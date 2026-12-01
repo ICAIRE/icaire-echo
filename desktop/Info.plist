@@ -8,6 +8,8 @@
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>ICAIRE Echo records the sound of your call (the other people) only while you record, on this computer. Nothing is sent anywhere.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>macOS lists recording the computer's sound under screen recording. ICAIRE Echo records only the sound of your call while you record, never the picture.</string>
+	<string>ICAIRE Echo records the sound of your call, and your screen when you turn on Screen video, only while you record. Everything stays on this computer.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>The meeting bot's window uses the camera only when you choose to talk through it. ICAIRE Echo never records the camera.</string>
 </dict>
 </plist>

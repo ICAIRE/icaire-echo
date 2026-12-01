@@ -1593,20 +1593,29 @@ async function loadAccount() {
     $('loginNote').textContent = 'Could not check Google sign-in.';
     return;
   }
+  const quit = MAC ? 'quit that window (⌘Q)' : 'close that window';
   $('loginText').textContent = account.signedIn ? (account.email ? `Bot signed in as ${account.email}` : 'Bot signed in to Google') : 'Sign the bot in to Google';
-  $('loginNote').textContent = account.signedIn ? 'Click to sign in with another account.' : 'Sign in if the meeting requires a Google account.';
+  $('loginNote').textContent = account.signingIn
+    ? `Finish in the Google window, then ${quit}.`
+    : account.signedIn
+      ? account.email
+        ? 'Click to choose or add another account.'
+        : account.checking
+          ? 'Checking which account…'
+          : 'Click to see or change the account.'
+      : 'Sign in if the meeting requires a Google account.';
   renderReadiness();
 }
 $('loginBtn').addEventListener('click', async () => {
   try {
     await api('/api/login');
-    toast('Finish signing in to Google, then close that window.');
-    // notice the sign-in as soon as it happens
+    toast(MAC ? 'Choose or add an account in the Google window, then quit it (⌘Q).' : 'Choose or add an account in the Google window, then close it.');
+    // follow the sign-in until the window is closed and Google has said which account it is
     let n = 0;
     const t = setInterval(async () => {
       await loadAccount();
-      if ((account && account.signedIn) || ++n > 60) clearInterval(t);
-    }, 5000);
+      if ((account && account.signedIn && account.email && !account.signingIn) || ++n > 120) clearInterval(t);
+    }, 3000);
   } catch (e) {
     toast(e.message);
   }

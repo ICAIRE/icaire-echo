@@ -305,5 +305,18 @@ test('/api/account excludes Chrome-only accounts when offline', async (t) => {
     writeHead(status) { assert.equal(status, 200); },
     end(body) { payload = JSON.parse(body); },
   });
-  assert.deepEqual(payload, { signedIn: false, accounts: [], email: null, source: 'profile' });
+  assert.deepEqual(payload, { signedIn: false, signingIn: false, accounts: [], email: null, checking: false, source: 'profile' });
+});
+
+test('a Chrome lock left by a stopped Chrome does not count as the profile in use', (t) => {
+  if (process.platform === 'win32') return t.skip('Windows locks the profile differently');
+  const { profileInUse } = require('../lib/session');
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-lock-'));
+  t.after(() => fs.rmSync(profile, { recursive: true, force: true }));
+  assert.equal(profileInUse(profile), false, 'no lock');
+  fs.symlinkSync(`${os.hostname()}-${process.pid}`, path.join(profile, 'SingletonLock'));
+  assert.equal(profileInUse(profile), true, 'a live process holds it');
+  fs.unlinkSync(path.join(profile, 'SingletonLock'));
+  fs.symlinkSync(`${os.hostname()}-999999`, path.join(profile, 'SingletonLock'));
+  assert.equal(profileInUse(profile), false, 'stale lock from a stopped Chrome');
 });

@@ -280,11 +280,29 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   }
   // Google supplies the default and sign-in order during a run. Offline, Chrome's
   // account_info is a profile inventory and cannot identify the default account.
+  // The bot's Google sign-in. Signed in or not comes from the profile's own files (the name of Google's session
+  // cookie; its value stays encrypted). WHICH account comes from Google itself: its account list, read hidden in the
+  // bot's browser whenever the sign-in changed and nothing else has the profile open, and kept in settings.json. The
+  // first account in that list is the one Meet uses.
+  let accountCheck = null;
+  function checkAccounts() {
+    if (accountCheck || (current && current.active) || runOptions.profile) return;
+    const { googleAccounts, profileInUse } = require('./lib/session');
+    if (profileInUse()) return;
+    accountCheck = googleAccounts()
+      .then((list) => writePrefs({ botAccounts: { accounts: list.filter((a) => a.valid).map((a) => a.email), at: Date.now() } }))
+      .catch(() => writePrefs({ botAccounts: { ...(readPrefs().botAccounts || { accounts: [] }), at: Date.now(), failed: true } }))
+      .finally(() => {
+        accountCheck = null;
+        broadcast();
+      });
+  }
   function botAccount() {
-    const { PROFILE, profileDir } = require('./lib/session');
+    const { PROFILE, profileDir, profileInUse } = require('./lib/session');
     if (current?.active && current.googleAccounts) {
       const listed = current.googleAccounts;
       const accounts = listed.filter((a) => a.valid).map((a) => a.email);
+      writePrefs({ botAccounts: { accounts, at: Date.now() } });
       return { signedIn: !!accounts.length, accounts, email: listed[0]?.valid ? listed[0].email : null, source: 'google' };
     }
     const profile = runOptions.profile || PROFILE;
@@ -292,6 +310,8 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
     let signedIn = false;
     // newer Chrome keeps the cookies under Network/
     const src = [path.join(dir, 'Network', 'Cookies'), path.join(dir, 'Cookies')].find((f) => fs.existsSync(f)) || path.join(dir, 'Cookies');
+    let changed = 0;
+    try { changed = fs.statSync(src).mtimeMs; } catch {}
     const tmp = path.join(require('os').tmpdir(), 'echo-cookies-' + process.pid + '.db');
     try {
       fs.copyFileSync(src, tmp); // Chrome may have the file open
@@ -305,7 +325,12 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
       db.close();
     } catch {}
     fs.rmSync(tmp, { force: true });
-    return { signedIn, accounts: [], email: null, source: 'profile' };
+    const signingIn = !runOptions.profile && !(current && current.active) && profileInUse(profile);
+    const known = readPrefs().botAccounts;
+    // the sign-in changed since Google was last asked: ask again (in the background; the answer comes with the next look)
+    if (signedIn && !signingIn && (!known || changed > known.at)) checkAccounts();
+    const accounts = signedIn && known && !known.failed ? known.accounts : [];
+    return { signedIn, signingIn, accounts, email: accounts[0] || null, checking: !!accountCheck, source: accounts.length ? 'google' : 'profile' };
   }
 
   const recDir = (id) => (/^[\w-]+$/.test(id || '') ? path.join(outRoot, id) : null);
@@ -528,6 +553,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
       if (req.method === 'POST' && p === '/api/join') {
         if (current && current.active) return json(res, 409, { error: 'The bot is already in a meeting. Stop it first.' });
         await closeSignInWindow(); // Chrome lets only one window use the bot's profile at a time
+        if (accountCheck) await accountCheck.catch(() => {}); // nor one Chrome: let a hidden account check finish first
         if (!HAS_CHROME && !runOptions.setupPage) return json(res, 400, { error: 'The meeting bot needs Google Chrome. Install it from google.com/chrome, then try again.' });
         const body = await readBody(req);
         let link = String(body.url || '').trim();
@@ -846,7 +872,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         if (current && current.active) return json(res, 409, { error: 'The bot is in a meeting. Stop it first, then sign it in.' });
         const { PROFILE, CHROME, profileDir } = require('./lib/session');
         fs.mkdirSync(PROFILE, { recursive: true });
-        spawn(CHROME, [`--user-data-dir=${PROFILE}`, `--profile-directory=${profileDir()}`, '--no-first-run', '--no-default-browser-check', 'https://accounts.google.com/'], { detached: true, stdio: 'ignore' }).unref();
+        spawn(CHROME, [`--user-data-dir=${PROFILE}`, `--profile-directory=${profileDir()}`, '--no-first-run', '--no-default-browser-check', 'https://accounts.google.com/AccountChooser?continue=' + encodeURIComponent('https://meet.google.com/')], { detached: true, stdio: 'ignore' }).unref();
         return json(res, 200, { ok: true });
       }
       // the Mac app runs without a window: the panel's Quit button ends it (never mid-recording or mid-job)
