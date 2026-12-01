@@ -85,6 +85,10 @@
             <label class="switch-line"><i data-icon="mic"></i><span>Talk through the bot</span><input id="talk" type="checkbox"></label>
             <p class="switch-help">Uses your microphone and camera in the bot's window.</p>
           </div>
+          <div class="panel-section">
+            <label class="switch-line"><i data-icon="notes"></i><span>Transcribe as we go</span><input id="liveTx" type="checkbox" aria-describedby="liveTxHint"></label>
+            <p class="switch-help" id="liveTxHint">The transcript is written while you record, so it is ready when you finish. Uses more of the computer during the meeting.</p>
+          </div>
         </div>
 
         <!-- an open recording -->
@@ -264,6 +268,12 @@
           <ol id="log" class="log"></ol>
         </div>
       </div>
+
+      <section class="live-text" id="liveText" aria-label="Transcript so far" aria-live="polite" hidden>
+        <h2>Transcript so far</h2>
+        <ol id="liveLines"></ol>
+        <p class="muted" id="liveEmpty">Lines appear here a few seconds after each person finishes speaking.</p>
+      </section>
     </section>
 
     <!-- one recording -->

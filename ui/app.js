@@ -495,7 +495,8 @@ async function startNative() {
   const system = $('localCall').checked;
   const video = $('localVideo').checked;
   try {
-    ({ id, dir, ffmpeg } = await api('/api/local/start', { native: true, title: $('newTitle').value, source: system ? 'microphone+computer' : 'microphone', people: Number($('people').value) || null }));
+    liveOn = $('liveTx').checked;
+    ({ id, dir, ffmpeg } = await api('/api/local/start', { native: true, live: liveOn, title: $('newTitle').value, source: system ? 'microphone+computer' : 'microphone', people: Number($('people').value) || null }));
     const r = await NATIVE.invoke('record_start', { dir, system, video, ffmpeg });
     local = { id, native: true, call: r.system, video: r.video, t0: performance.now(), levels: [], device: r.device || 'Microphone', pausedMs: 0 };
     const warnings = [];
@@ -565,7 +566,8 @@ async function startLocal() {
   const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', ''].find((m) => !m || (window.MediaRecorder && MediaRecorder.isTypeSupported(m)));
   let id;
   try {
-    ({ id } = await api('/api/local/start', { mime, title: $('newTitle').value, source: shared ? 'microphone+computer' : 'microphone', people: Number($('people').value) || null }));
+    liveOn = $('liveTx').checked;
+    ({ id } = await api('/api/local/start', { mime, live: liveOn, title: $('newTitle').value, source: shared ? 'microphone+computer' : 'microphone', people: Number($('people').value) || null }));
   } catch (e) {
     stream.getTracks().forEach((t) => t.stop());
     if (shared) shared.getTracks().forEach((t) => t.stop());
@@ -694,7 +696,8 @@ async function join() {
   }
   $('bigBtn').disabled = true;
   try {
-    const s = await api('/api/join', { url: $('url').value, name: $('name').value, title: $('newTitle').value, show: $('show').checked || $('talk').checked, talk: $('talk').checked });
+    liveOn = $('liveTx').checked;
+    const s = await api('/api/join', { url: $('url').value, name: $('name').value, title: $('newTitle').value, show: $('show').checked || $('talk').checked, talk: $('talk').checked, live: liveOn });
     snap = s;
     receivedAt = performance.now();
     lastStatus = s.status;
@@ -1724,13 +1727,36 @@ function connect() {
     if (window.onVoiceState) window.onVoiceState(data);
     if (data.whisperSetup) showWhisperSetup(data.whisperSetup);
     if (data.update) showUpdate(data.update);
+    renderLiveText(data.live);
     $('quitBtn').hidden = !data.background;
   };
 }
 
+// ---------- transcribe as we go ----------
+// the recording's lines so far (lib/live.js on the app's side), newest at the bottom, in a box of fixed height
+let liveOn = false;
+let liveShown = '';
+function renderLiveText(all) {
+  const box = $('liveText');
+  const id = (local && local.id) || (snap && snap.active && snap.id) || null;
+  const show = liveOn && isLive() && !!id;
+  box.hidden = !show;
+  if (!show) return;
+  const lines = (all && all[id] && all[id].lines) || [];
+  const key = JSON.stringify(lines.slice(-8));
+  if (key === liveShown) return;
+  liveShown = key;
+  $('liveEmpty').hidden = lines.length > 0;
+  $('liveLines').replaceChildren(...lines.slice(-8).map((l) => el('li', {}, el('time', {}, mmss(l.start)), el('span', { dir: 'auto' }, l.text))));
+}
+$('liveTx').addEventListener('change', () => {
+  try { localStorage.setItem('echo.live', $('liveTx').checked ? '1' : '0'); } catch {}
+});
+
 // ---------- start ----------
 $('videoSwitch').hidden = $('videoHint').hidden = !NATIVE;
 try {
+  $('liveTx').checked = localStorage.getItem('echo.live') === '1';
   if (NATIVE) $('localVideo').checked = localStorage.getItem('echo.video') === '1';
   const call = localStorage.getItem('echo.call');
   if (call !== null) $('localCall').checked = call === '1';

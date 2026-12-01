@@ -263,6 +263,13 @@ body[data-status='waiting'] .rec-dot, body[data-status='joining'] .rec-dot, body
 .capture-status { display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: center; margin-top: 14px; font-size: 11px; color: #a0bbbd; }
 .capture-status span { display: inline-flex; align-items: center; gap: 7px; }
 .capture-status .on { color: #b4e181; }
+/* transcribe as we go: the lines so far, in a box of fixed height (nothing below it moves as lines arrive) */
+.live-text { margin-top: 16px; border: 1px solid var(--edge); border-radius: 12px; padding: 12px 16px; height: 172px; overflow: hidden; display: flex; flex-direction: column; background: var(--card); }
+.live-text h2 { font-size: 12px; font-weight: 600; color: #b9ced3; margin: 0 0 8px; }
+.live-text ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; justify-content: flex-end; flex: 1; overflow: hidden; gap: 6px; }
+.live-text li { display: grid; grid-template-columns: 42px 1fr; gap: 10px; font-size: 13px; line-height: 1.45; color: var(--text); }
+.live-text time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; padding-top: 2px; }
+.live-text .muted { font-size: 12px; margin: 0; }
 .capture-status svg.i { width: 16px; height: 16px; }
 
 .live-card { margin-top: 20px; border-radius: 17px; border: 1px solid #d9e3df; overflow: hidden; }

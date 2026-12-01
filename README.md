@@ -50,6 +50,12 @@ meetings. **More** shows whether the bot is signed in.
 when the browser asks what to share, pick the meeting's tab and keep **Also share tab audio** on (on
 Windows, **Entire screen** with **Also share system audio**). Tap the button to pause and again to carry on.
 
+**Transcribe as we go** (in Recording details) writes the transcript while you record, so it is ready a few
+seconds after you finish instead of minutes later, and the lines appear under the recorder as people talk. It uses
+more of the computer during the meeting, so it is off unless you turn it on. For the bot, names come from Meet as it
+goes; on this computer, the voices are told apart at the end, and the few lines where two people overlap are
+written again.
+
 The transcript says who spoke as *Speaker 1*, *Speaker 2* and so on: the app tells the voices apart on
 this computer. Give each one a name under **People**; the whole transcript follows.
 

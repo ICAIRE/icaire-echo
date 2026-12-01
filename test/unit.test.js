@@ -320,3 +320,36 @@ test('a Chrome lock left by a stopped Chrome does not count as the profile in us
   fs.symlinkSync(`${os.hostname()}-999999`, path.join(profile, 'SingletonLock'));
   assert.equal(profileInUse(profile), false, 'stale lock from a stopped Chrome');
 });
+
+test('transcribe as we go: 48 kHz audio read in pieces comes out at 16 kHz, unchanged', () => {
+  const { Downsampler } = require('../lib/live');
+  const tone = (n, rate) => Float32Array.from({ length: n }, (_, i) => Math.sin((2 * Math.PI * 300 * i) / rate));
+  const d = new Downsampler(48000);
+  const input = tone(48000 * 3, 48000);
+  let got = [];
+  for (let at = 0; at < input.length; at += 7777) got.push(...d.push(input.subarray(at, at + 7777)));
+  assert.ok(Math.abs(got.length - 48000) <= 2, `3 s at 16 kHz: ${got.length} samples`);
+  const want = tone(got.length, 16000);
+  let err = 0;
+  for (let i = 100; i < got.length - 100; i++) err = Math.max(err, Math.abs(got[i] - want[i]));
+  assert.ok(err < 0.05, `the tone survives the pieces (largest difference ${err.toFixed(3)})`);
+});
+
+test('transcribe as we go: a WAV is read while it is still being written', () => {
+  const { WavFollower } = require('../lib/live');
+  const wav = require('../lib/wav');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-follow-'));
+  const full = path.join(dir, 'full.wav');
+  wav.writeFloat(full, Float32Array.from({ length: 24000 * 2 }, (_, i) => (i % 100) / 100), 24000);
+  const buf = fs.readFileSync(full);
+  const grow = path.join(dir, 'mic.wav');
+  fs.writeFileSync(grow, buf.subarray(0, 44)); // the header, as the desktop app writes it first
+  const f = new WavFollower(grow);
+  let n = 0;
+  for (let at = 44; at < buf.length; at += 9600) {
+    fs.appendFileSync(grow, buf.subarray(at, at + 9600));
+    n += f.read().length;
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.ok(Math.abs(n - 32000) <= 2, `2 s at 16 kHz: ${n} samples`);
+});

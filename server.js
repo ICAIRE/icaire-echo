@@ -9,6 +9,7 @@ const { BotRun } = require('./lib/runner');
 const { writeTranscript } = require('./merge');
 const { ts } = require('./lib/timeline');
 const whisper = require('./lib/whisper');
+const { LiveTranscript, LiveFinishJob } = require('./lib/live');
 const kokoro = require('./lib/kokoro');
 const chatterbox = require('./lib/chatterbox');
 const { Updater, RESTART_CODE } = require('./lib/updater');
@@ -58,6 +59,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
     current: current && current.snapshot(),
     transcribe: job && job.snapshot(),
     voice: voiceJob && voiceJob.snapshot(),
+    live: lives.size ? Object.fromEntries([...lives].filter(([, l]) => l).map(([id, l]) => [id, { lines: l.recent(30), at: Math.round(l.scan) }])) : null,
     voiceSetup: voiceSetup.status === 'idle' ? null : voiceSetup.snapshot(),
     whisperSetup: whisperSetup.status === 'idle' ? null : whisperSetup.snapshot(),
     voiceExtra: voiceExtra.status === 'idle' ? null : voiceExtra.snapshot(),
@@ -80,6 +82,28 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
     else if (!pending) pending = setTimeout(send, wait);
   };
 
+  // "Transcribe as we go": one live transcript per recording in progress, by recording id (lib/live.js)
+  const lives = new Map();
+  async function startLive(id, dir, sources, turns = null) {
+    try {
+      const w = await whisperDetect();
+      if (!w.available) return null;
+      const model = w.models.find((m) => m.name === chosenModel(w)) || w.models[0];
+      const live = new LiveTranscript({ dir, sources, engine: w.engine, model, turns });
+      live.on('update', () => broadcast());
+      lives.set(id, live.start());
+      return live;
+    } catch (e) {
+      console.log('live transcript: ' + e.message);
+      return null;
+    }
+  }
+  const endLive = (id) => {
+    const live = lives.get(id);
+    lives.delete(id);
+    if (live) live.dispose();
+  };
+
   async function startTranscription(id, { model: modelName, language } = {}) {
     const dir = recDir(id);
     if (!dir || !fs.existsSync(path.join(dir, 'audio.wav'))) throw Object.assign(new Error('This recording has no audio.wav.'), { code: 404 });
@@ -91,7 +115,15 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
     let meta = {};
     try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch {}
     const separate = meta.kind === 'local' && meta.people !== 1 && !fs.existsSync(path.join(dir, 'speakers.json')) && diarize.engineReady() && process.env.MRB_NO_SPEAKERS !== '1';
-    job = new whisper.TranscribeJob({ id, audio: path.join(dir, 'audio.wav'), out: path.join(dir, 'whisper.json'), engine: w.engine, device: w.device, model, language, separate, people: meta.people || null });
+    // transcribed as it went: only the end is left (the same model, unless another one was asked for now)
+    const live = lives.get(id);
+    lives.delete(id);
+    const opts = { id, audio: path.join(dir, 'audio.wav'), out: path.join(dir, 'whisper.json'), engine: w.engine, device: w.device, model, language, separate, people: meta.people || null };
+    if (live && !live.failed && live.model.path === model.path && !language) job = new LiveFinishJob({ ...opts, live });
+    else {
+      if (live) live.dispose();
+      job = new whisper.TranscribeJob(opts);
+    }
     job.on('update', broadcast);
     const mine = job;
     mine.run().then(() => {
@@ -568,12 +600,22 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         current = new BotRun({ ...runOptions, outRoot, url: u.toString(), account, name, show: !!body.show || !!body.talk, talk: !!body.talk });
         current.on('update', broadcast);
         const run = current;
+        if (body.live) {
+          // transcribe as it goes, with Meet's own speaker turns
+          const watch = () => {
+            if (run.status !== 'recording' || lives.has(run.id) || !run.outDir) return;
+            lives.set(run.id, null); // claimed
+            startLive(run.id, run.outDir, { stream: path.join(run.outDir, 'audio.part') }, () => (run.timeline?.segments || []).map((g) => [g.start, g.end, g.pid])).then((l) => !l && lives.delete(run.id));
+          };
+          run.on('update', watch);
+        }
         const title = cleanTitle(body.title);
         run.run().then(() => {
           if (title && run.outDir && fs.existsSync(run.outDir)) try { setTitle(run.outDir, title); } catch {}
           broadcast();
           // the transcript is the payoff: start it as soon as the meeting is saved
-          if (autoTranscribe && run.status === 'done') startTranscription(run.id).catch(() => {});
+          if (autoTranscribe && run.status === 'done') startTranscription(run.id).catch(() => endLive(run.id));
+          else endLive(run.id);
         });
         return json(res, 200, current.snapshot());
       }
@@ -817,6 +859,8 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         local.set(id, { startedAt: new Date().toISOString(), title: cleanTitle(body.title), mime: String(body.mime || 'audio/webm').slice(0, 80), source: body.source === 'microphone+computer' ? 'microphone+computer' : 'microphone', people: people >= 1 && people <= 20 ? people : null });
         // the desktop app records natively into this folder (mic.wav, system.wav); the browser sends chunks of audio.part
         if (!body.native) fs.writeFileSync(path.join(dir, 'audio.part'), '');
+        // transcribe as it goes: the desktop app's two files as they grow, or the browser's audio.part
+        if (body.live) startLive(id, dir, body.native ? { wavs: [path.join(dir, 'mic.wav'), path.join(dir, 'system.wav')] } : { stream: path.join(dir, 'audio.part') });
         // ffmpeg: the app's own copy, for the desktop app to encode the screen video with
         return json(res, 200, { id, dir, ffmpeg: ffmpegPath });
       }
@@ -830,6 +874,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         const rec = local.get(m[1]);
         if (!rec) return json(res, 404, { error: 'No recording in progress with that id.' });
         local.delete(m[1]);
+        if (lives.get(m[1])) lives.get(m[1]).stop(); // the files are mixed and removed below; the rest comes from audio.wav
         const body = await readBody(req);
         const dir = path.join(outRoot, m[1]);
         const part = path.join(dir, 'audio.part');
@@ -851,6 +896,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         } else {
           if (!fs.existsSync(part) || fs.statSync(part).size === 0) {
             fs.rmSync(dir, { recursive: true, force: true });
+            endLive(m[1]);
             return json(res, 400, { error: 'Nothing was recorded. Check that the microphone is allowed and working.' });
           }
           const ok = await toWav(part, path.join(dir, 'audio.wav'));
@@ -861,8 +907,8 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ kind: 'local', ...(rec.title ? { title: rec.title } : {}), source: rec.source, startedAt: rec.startedAt, durationSec, people: rec.people, ...(video ? { video: true } : {}) }, null, 2));
         let transcribe = null;
         if (body.transcribe !== false) {
-          try { transcribe = await startTranscription(m[1], {}); } catch (e) { transcribe = { error: e.message }; }
-        }
+          try { transcribe = await startTranscription(m[1], {}); } catch (e) { transcribe = { error: e.message }; endLive(m[1]); }
+        } else endLive(m[1]);
         return json(res, 200, { id: m[1], durationSec, transcribe });
       }
       // is the bot signed in to Google? (read from its own profile on this computer, nothing is sent anywhere)
