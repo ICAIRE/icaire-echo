@@ -518,20 +518,47 @@ async function startNative() {
     err.textContent = String((e && e.message) || e);
     return;
   }
-  local.timer = setInterval(async () => {
-    const me = local;
-    if (!me || me.pausedAt || me.stopping) return;
-    try {
-      const l = await NATIVE.invoke('record_level');
-      me.levels.push(Math.min(1000, Math.round(Math.max(l.mic, l.system) * 1000)));
-      if (me.levels.length > 600) me.levels.shift();
-    } catch {}
-  }, 100);
+  watchNative(local);
   btn.disabled = false;
   $('notice').hidden = true;
   if (where().family !== 'record' || where().page === 'rec') location.hash = '#record';
   render();
   route();
+}
+
+// the level of a native recording, ten times a second; a microphone that stopped, or never gave any sound, is said
+function watchNative(me) {
+  me.timer = setInterval(async () => {
+    if (local !== me || me.pausedAt || me.stopping) return;
+    try {
+      const l = await NATIVE.invoke('record_level');
+      me.levels.push(Math.min(1000, Math.round(Math.max(l.mic, l.system) * 1000)));
+      if (me.levels.length > 600) me.levels.shift();
+      if (l.micLost && !me.toldLost) {
+        me.toldLost = true;
+        showNotice('The microphone stopped', 'It was disconnected or stopped working. The recording goes on with the computer\'s sound only. End it and start again to use the microphone.');
+      } else if (l.micSilent && !me.toldSilent) {
+        me.toldSilent = true;
+        showNotice('The microphone gives no sound', MAC ? 'ICAIRE Echo may not be allowed to use it: System Settings › Privacy & Security › Microphone. Check the right microphone is chosen too.' : 'Check that ICAIRE Echo may use it (Settings › Privacy & security › Microphone) and that the right microphone is chosen.');
+      }
+    } catch {}
+  }, 100);
+}
+
+// a page that was reloaded while the app recorded (a refresh, say): it finds that recording again, with its Stop
+async function reattachNative() {
+  try {
+    const st = await NATIVE.invoke('record_status');
+    if (!st.recording || local) return;
+    const id = String(st.dir || '').split(/[\\/]/).pop();
+    if (!id) return;
+    const now = performance.now();
+    local = { id, native: true, call: false, video: false, t0: now - st.elapsed * 1000, levels: [], device: st.device || 'Microphone', pausedMs: 0, pausedAt: st.paused ? now : null };
+    watchNative(local);
+    location.hash = '#record';
+    render();
+    route();
+  } catch {}
 }
 
 async function startLocal() {
@@ -796,6 +823,14 @@ function renderRail() {
   });
   const box = $('recList');
   peaksSeen.disconnect();
+if (NATIVE) reattachNative();
+// the desktop app could not start the app's server again
+window.echoStartError = (text) => showNotice('ICAIRE Echo could not start', String(text));
+// started again after it stopped unexpectedly (the desktop app restarts it; what was being recorded is kept)
+if (new URLSearchParams(location.search).has('restarted')) {
+  history.replaceState(null, '', location.pathname + location.hash);
+  showNotice('ICAIRE Echo started again', 'It stopped unexpectedly. Anything that was being recorded up to then is saved in your recordings.');
+}
   const keep = new Map([...box.children].map((n) => [n.dataset.id, n]));
   box.replaceChildren(
     ...list.map((r) => {

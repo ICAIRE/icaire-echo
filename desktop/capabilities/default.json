@@ -16,6 +16,7 @@
     "allow-record-start",
     "allow-record-pause",
     "allow-record-level",
+    "allow-record-status",
     "allow-record-stop",
     "allow-quit-now"
   ]

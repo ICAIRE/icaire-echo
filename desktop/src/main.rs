@@ -87,6 +87,8 @@ fn start_server(handle: &tauri::AppHandle) -> Result<u16, String> {
     std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
     bring_over_old_data(&data);
     let port = free_port();
+    // known from here on: closing the window during the start reaches this app, never another one on 4777
+    *handle.state::<App>().port.lock().unwrap() = port;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(log_file()).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&node);
     cmd.arg("server.js")
@@ -131,13 +133,27 @@ fn stop_server(handle: &tauri::AppHandle) {
     let child = state.child.lock().unwrap().take();
     if let Some(mut c) = child {
         let port = *state.port.lock().unwrap();
-        let _ = request(port, "POST", "/api/quit");
-        let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_secs(3) {
-            if let Ok(Some(_)) = c.try_wait() {
+        let wait = |c: &mut Child, secs: u64| {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                if let Ok(Some(_)) = c.try_wait() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        if request(port, "POST", "/api/quit") == Some(200) && wait(&mut c, 3) {
+            return;
+        }
+        // something is still running (the app was ended from the Dock, or the computer logs out): asked to stop
+        // and save, as Ctrl+C does (a meeting is left and its files written), before it is ended
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill").args(["-INT", &c.id().to_string()]).status();
+            if wait(&mut c, 20) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
         }
         let _ = c.kill();
     }
@@ -176,16 +192,39 @@ fn record_pause(state: tauri::State<'_, App>, paused: bool) -> Result<(), String
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Level {
     mic: f32,
     system: f32,
+    /// the microphone reported an error and gives no more sound
+    mic_lost: bool,
+    /// recording for a while and the microphone gave nothing but silence (not allowed, or dead)
+    mic_silent: bool,
 }
 
 #[tauri::command]
 fn record_level(state: tauri::State<'_, App>) -> Level {
     match state.recording.lock().unwrap().as_ref() {
-        Some(r) => Level { mic: r.mic.level(), system: r.system.as_ref().map(|s| s.level()).unwrap_or(0.0) },
-        None => Level { mic: 0.0, system: 0.0 },
+        Some(r) => Level { mic: r.mic.level(), system: r.system.as_ref().map(|s| s.level()).unwrap_or(0.0), mic_lost: r.mic.lost.load(std::sync::atomic::Ordering::Relaxed), mic_silent: r.mic.silent() },
+        None => Level { mic: 0.0, system: 0.0, mic_lost: false, mic_silent: false },
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Status {
+    recording: bool,
+    paused: bool,
+    elapsed: f64,
+    dir: Option<String>,
+    device: Option<String>,
+}
+
+/// what the shell is recording: a page that was reloaded mid-recording finds it again (its Stop, its clock)
+#[tauri::command]
+fn record_status(state: tauri::State<'_, App>) -> Status {
+    match state.recording.lock().unwrap().as_ref() {
+        Some(r) => Status { recording: true, paused: r.paused(), elapsed: r.elapsed(), dir: Some(r.dir.to_string_lossy().into_owned()), device: Some(r.device.clone()) },
+        None => Status { recording: false, paused: false, elapsed: 0.0, dir: None, device: None },
     }
 }
 
@@ -229,6 +268,44 @@ fn video_test(args: &[String]) -> ! {
 /// the app's code was updated (lib/updater.js RESTART_CODE): start it again instead of closing
 const RESTART_CODE: i32 = 75;
 
+/// Closing the window, or Quit (⌘Q): the app quits itself when nothing is recording or being made; otherwise the
+/// page asks first ("Quit anyway" calls quit_now). Before the app has started there is nothing to ask about.
+fn ask_to_quit(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let state = handle.state::<App>();
+        let port = *state.port.lock().unwrap();
+        let recording_here = state.recording.lock().unwrap().is_some();
+        let server_up = state.child.lock().unwrap().as_mut().map(|c| matches!(c.try_wait(), Ok(None))).unwrap_or(false);
+        if !server_up || (!recording_here && matches!(request(port, "POST", "/api/quit"), Some(200) | None)) {
+            *state.quitting.lock().unwrap() = true;
+            stop_server(&handle);
+            handle.exit(0);
+        } else if let Some(w) = handle.get_webview_window("main") {
+            let _ = w.eval("window.echoConfirmQuit ? window.echoConfirmQuit() : window.__TAURI__ && window.__TAURI__.core.invoke('quit_now')");
+        }
+    });
+}
+
+/// The Mac's app menu with its own Quit: the standard one ends the app at once (no window close, no question), so
+/// ⌘Q would end a meeting or a recording without asking. Everything else is the usual menu.
+#[cfg(target_os = "macos")]
+fn app_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
+    let menu = Menu::default(handle)?;
+    if let Some(MenuItemKind::Submenu(app)) = menu.items()?.into_iter().next() {
+        for item in app.items()? {
+            if let MenuItemKind::Predefined(p) = &item {
+                if p.text().map(|t| t.starts_with("Quit")).unwrap_or(false) {
+                    app.remove(p)?;
+                }
+            }
+        }
+        app.append(&PredefinedMenuItem::separator(handle)?)?;
+        app.append(&MenuItem::with_id(handle, "quit", "Quit ICAIRE Echo", true, Some("CmdOrCtrl+Q"))?)?;
+    }
+    Ok(menu)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 5 && args[1] == "--video-test" {
@@ -244,19 +321,25 @@ fn main() {
             }
         }))
         .manage(App { port: Mutex::new(WANTED_PORT), child: Mutex::new(None), recording: Mutex::new(None), quitting: Mutex::new(false) })
-        .invoke_handler(tauri::generate_handler![record_start, record_pause, record_level, record_stop, quit_now])
+        .invoke_handler(tauri::generate_handler![record_start, record_pause, record_level, record_status, record_stop, quit_now])
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_menu(app_menu(app.handle())?)?;
             let handle = app.handle().clone();
             // starts that ended in a crash: updated code that cannot start gives way to the installed code after
             // two (lib/handoff.js), so the third start runs that
             let mut crashed = 0;
+            let mut restarted = false;
             std::thread::spawn(move || loop {
                 match start_server(&handle) {
                     Ok(port) => {
                         *handle.state::<App>().port.lock().unwrap() = port;
                         if let Some(w) = handle.get_webview_window("main") {
-                            let _ = w.navigate(format!("http://localhost:{port}/").parse().unwrap());
+                            // after a crash the page says so (and that the recording up to then is kept)
+                            let url = if restarted { format!("http://localhost:{port}/?restarted=1") } else { format!("http://localhost:{port}/") };
+                            let _ = w.navigate(url.parse().unwrap());
                         }
+                        restarted = false;
                         // the app ended on its own: after an update of its code (RESTART_CODE) it starts again with
                         // the new code; otherwise (Quit under More) the window closes too
                         let code = loop {
@@ -272,7 +355,22 @@ fn main() {
                                 None => break None,
                             }
                         };
-                        if code == Some(RESTART_CODE) && !*handle.state::<App>().quitting.lock().unwrap() {
+                        let quitting = *handle.state::<App>().quitting.lock().unwrap();
+                        if code == Some(RESTART_CODE) && !quitting {
+                            continue;
+                        }
+                        // ended on its own without being asked (a crash, not Quit, which ends with 0): what is being
+                        // recorded here is closed and handed to the restarted app (its lock let go, lib/inuse.js),
+                        // which saves it, and the app starts again; a few times at most
+                        if !quitting && code != Some(0) && crashed < 3 {
+                            crashed += 1;
+                            let recording = handle.state::<App>().recording.lock().unwrap().take();
+                            if let Some(r) = recording {
+                                let dir = r.dir.clone();
+                                r.stop();
+                                let _ = std::fs::remove_file(dir.join("recording.lock"));
+                            }
+                            restarted = true;
                             continue;
                         }
                         handle.exit(0);
@@ -285,13 +383,19 @@ fn main() {
                         }
                         if let Some(w) = handle.get_webview_window("main") {
                             let msg = serde_json::to_string(&e).unwrap_or_default();
-                            let _ = w.eval(&format!("window.showError && window.showError({msg})"));
+                            // (its own name: the app's page has a showError of its own, for voice-overs)
+                            let _ = w.eval(&format!("window.echoStartError && window.echoStartError({msg})"));
                         }
                         return;
                     }
                 }
             });
             Ok(())
+        })
+        .on_menu_event(|handle, event| {
+            if event.id().as_ref() == "quit" {
+                ask_to_quit(handle.clone());
+            }
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -300,21 +404,7 @@ fn main() {
                     return;
                 }
                 api.prevent_close();
-                std::thread::spawn(move || {
-                    let state = handle.state::<App>();
-                    let port = *state.port.lock().unwrap();
-                    let recording_here = state.recording.lock().unwrap().is_some();
-                    // the app quits itself when nothing is recording or being made; otherwise the page asks first
-                    if !recording_here && matches!(request(port, "POST", "/api/quit"), Some(200) | None) {
-                        *state.quitting.lock().unwrap() = true;
-                        stop_server(&handle);
-                        handle.exit(0);
-                    } else {
-                        if let Some(w) = handle.get_webview_window("main") {
-                            let _ = w.eval("window.echoConfirmQuit ? window.echoConfirmQuit() : null");
-                        }
-                    }
-                });
+                ask_to_quit(handle);
             }
         })
         .build(tauri::generate_context!())

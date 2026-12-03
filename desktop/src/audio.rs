@@ -1,6 +1,8 @@
 //! Native recording for "On this computer": the microphone, and the computer's own sound (the call), each written
 //! to its own WAV file in the recording's folder (`mic.wav`, `system.wav`, 32-bit float, mono, at the device's rate).
-//! When the recording ends, the app mixes them into `audio.wav` with ffmpeg, so nothing here has to line up two clocks.
+//! When the recording ends, the app mixes them into `audio.wav` with ffmpeg, both from their first sample. So the
+//! computer's sound is kept in step with the microphone here: where no sound came (WASAPI loopback sends nothing
+//! while nothing plays; the track also starts a moment after the microphone), silence is written, never skipped.
 //!
 //! - Microphone: CoreAudio / WASAPI through cpal.
 //! - The computer's sound: ScreenCaptureKit on a Mac (macOS asks once for "Screen & System Audio Recording"; only
@@ -27,11 +29,26 @@ pub struct Track {
     level_x10k: AtomicU32,
     frames: AtomicU64,
     rate: AtomicU32,
+    /// the microphone, for the computer's sound: silence is written where it lags behind (see the top of the file)
+    follow: Option<Arc<Track>>,
+    /// any sound at all (not silence) has come: a microphone that only ever gives zeros is not allowed, or dead
+    heard: AtomicBool,
+    /// the device reported an error (unplugged, a headset that dropped): it gives no more sound
+    pub lost: AtomicBool,
 }
 
 impl Track {
     fn new(paused: Arc<AtomicBool>) -> Arc<Track> {
-        Arc::new(Track { writer: Mutex::new(None), paused, level_x10k: AtomicU32::new(0), frames: AtomicU64::new(0), rate: AtomicU32::new(0) })
+        Self::following(paused, None)
+    }
+
+    fn following(paused: Arc<AtomicBool>, follow: Option<Arc<Track>>) -> Arc<Track> {
+        Arc::new(Track { writer: Mutex::new(None), paused, level_x10k: AtomicU32::new(0), frames: AtomicU64::new(0), rate: AtomicU32::new(0), follow, heard: AtomicBool::new(false), lost: AtomicBool::new(false) })
+    }
+
+    /// recording for a while and never a single sample that was not zero
+    pub fn silent(&self) -> bool {
+        self.seconds() > 5.0 && !self.heard.load(Ordering::Relaxed)
     }
 
     fn open(&self, path: &Path, rate: u32) -> Result<(), String> {
@@ -54,8 +71,25 @@ impl Track {
         let mut sum = 0f32;
         let mut n = 0u64;
         if let Some(w) = self.writer.lock().unwrap().as_mut() {
+            // behind the microphone by more than a fifth of a second: the missing time is silence
+            if let Some(m) = &self.follow {
+                let (mr, r) = (m.rate.load(Ordering::SeqCst) as u64, self.rate.load(Ordering::SeqCst) as u64);
+                if mr > 0 && r > 0 {
+                    let want = m.frames.load(Ordering::Relaxed) * r / mr;
+                    let have = self.frames.load(Ordering::Relaxed) + (data.len() / channels) as u64;
+                    if have + r / 5 < want {
+                        for _ in 0..(want - have) {
+                            let _ = w.write_sample(0f32);
+                        }
+                        self.frames.fetch_add(want - have, Ordering::Relaxed);
+                    }
+                }
+            }
             for frame in data.chunks(channels) {
                 let s = frame.iter().sum::<f32>() / channels as f32;
+                if s != 0.0 {
+                    self.heard.store(true, Ordering::Relaxed);
+                }
                 let _ = w.write_sample(s);
                 sum += s * s;
                 n += 1;
@@ -93,9 +127,11 @@ pub struct Recording {
     /// the screen, when asked for (video.rs); `video_error` says why it could not start
     pub video: Option<crate::video::Video>,
     pub video_error: Option<String>,
+    pub dir: PathBuf,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+    started: std::time::Instant,
 }
 
 impl Recording {
@@ -119,14 +155,14 @@ impl Recording {
             }
             Err(_) => {
                 stop.store(true, Ordering::SeqCst);
-                return Err("The microphone did not start. Allow ICAIRE Echo under System Settings › Privacy & Security › Microphone, then try again.".into());
+                return Err(format!("The microphone did not start. {}, then try again.", MIC_PERMISSION));
             }
         };
 
         let anchor = std::time::Instant::now(); // the microphone is recording: the video counts from here
         let (mut sys_track, mut system_error) = (None, None);
         if system {
-            let t = Track::new(paused.clone());
+            let t = Track::following(paused.clone(), Some(mic.clone()));
             let (tx, rx) = mpsc::channel::<Result<String, String>>();
             threads.push(spawn_input(t.clone(), dir.join("system.wav"), stop.clone(), tx, Source::System));
             match rx.recv_timeout(Duration::from_secs(90)) {
@@ -143,11 +179,20 @@ impl Recording {
                 Err(e) => video_error = Some(e),
             }
         }
-        Ok(Recording { mic, system: sys_track, device, system_error, video, video_error, paused, stop, threads })
+        Ok(Recording { mic, system: sys_track, device, system_error, video, video_error, dir: dir.to_path_buf(), paused, stop, threads, started: anchor })
     }
 
     pub fn set_paused(&self, on: bool) {
         self.paused.store(on, Ordering::SeqCst);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// seconds since it started, pauses included (the page's clock)
+    pub fn elapsed(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
     }
 
     /// Stops both, closes the files (bounded: a device stuck in the OS is left to its thread), returns the seconds recorded.
@@ -172,6 +217,12 @@ impl Recording {
         self.mic.seconds()
     }
 }
+
+/// where the microphone is allowed, in the words of each system
+#[cfg(target_os = "windows")]
+pub const MIC_PERMISSION: &str = "Allow microphone access under Settings › Privacy & security › Microphone";
+#[cfg(not(target_os = "windows"))]
+pub const MIC_PERMISSION: &str = "Allow ICAIRE Echo under System Settings › Privacy & Security › Microphone";
 
 #[derive(Clone, Copy)]
 enum Source {
@@ -222,7 +273,12 @@ fn open_cpal(track: &Arc<Track>, path: &Path, source: Source) -> Result<(cpal::S
     let name = device.name().unwrap_or_else(|_| "Microphone".into());
     let channels = config.channels() as usize;
     track.open(path, config.sample_rate().0)?;
-    let err = |e| eprintln!("audio stream error: {e}");
+    // a device that fails mid-way (unplugged, a headset that dropped) gives no more sound: said, not only logged
+    let lost = track.clone();
+    let err = move |e| {
+        eprintln!("audio stream error: {e}");
+        lost.lost.store(true, Ordering::Relaxed);
+    };
     let cfg: cpal::StreamConfig = config.clone().into();
     let t = track.clone();
     let stream = match config.sample_format() {
@@ -233,7 +289,7 @@ fn open_cpal(track: &Arc<Track>, path: &Path, source: Source) -> Result<(cpal::S
         other => return Err(format!("The sound device uses a format this app does not read ({other:?}).")),
     }
     .map_err(|e| match source {
-        Source::Microphone => format!("The microphone could not be opened: {e}. Allow ICAIRE Echo under System Settings › Privacy & Security › Microphone."),
+        Source::Microphone => format!("The microphone could not be opened: {e}. {MIC_PERMISSION}."),
         Source::System => format!("The computer's sound could not be opened: {e}"),
     })?;
     stream.play().map_err(|e| format!("The sound device would not start: {e}"))?;
@@ -301,5 +357,57 @@ mod mac_system {
                 let _ = ready.send(Err(e));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // the computer's sound starts late and has a silent stretch with no sound at all: it stays in step with the mic
+    #[test]
+    fn system_sound_keeps_in_step_with_the_microphone() {
+        let dir = std::env::temp_dir().join(format!("echo-track-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paused = Arc::new(AtomicBool::new(false));
+        let mic = Track::new(paused.clone());
+        mic.open(&dir.join("mic.wav"), 48_000).unwrap();
+        let sys = Track::following(paused.clone(), Some(mic.clone()));
+        sys.open(&dir.join("system.wav"), 48_000).unwrap();
+        let tick = vec![0.1f32; 480]; // 10 ms
+        for _ in 0..50 {
+            mic.push(&tick, 1); // 0.5 s of microphone before the computer's sound starts
+        }
+        for _ in 0..100 {
+            mic.push(&tick, 1);
+            sys.push(&tick, 1);
+        }
+        for _ in 0..300 {
+            mic.push(&tick, 1); // 3 s in which nothing played: loopback sent nothing
+        }
+        mic.push(&tick, 1);
+        sys.push(&tick, 1);
+        let (m, s) = (mic.frames.load(Ordering::Relaxed), sys.frames.load(Ordering::Relaxed));
+        mic.finish();
+        sys.finish();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(m.abs_diff(s) <= 480 * 21, "mic {m} frames, system {s}: more than 0.2 s apart");
+        assert!(sys.heard.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_microphone_that_gives_only_zeros_is_silent() {
+        let dir = std::env::temp_dir().join(format!("echo-silent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mic = Track::new(Arc::new(AtomicBool::new(false)));
+        mic.open(&dir.join("mic.wav"), 48_000).unwrap();
+        for _ in 0..600 {
+            mic.push(&vec![0f32; 480], 1);
+        }
+        assert!(mic.silent());
+        mic.push(&[0.01], 1);
+        assert!(!mic.silent());
+        mic.finish();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

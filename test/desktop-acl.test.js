@@ -37,8 +37,11 @@ test('every command the shell registers is declared and allowed for the main win
   const conf = JSON.parse(read('tauri.conf.json'));
   const label = conf.app.windows[0].label;
   assert.ok(cap.windows.includes(label), `the capability must apply to the "${label}" window`);
-  const nav = /navigate\(format!\("(https?):\/\/([^:/]+):\{port\}\/"\)/.exec(main);
-  assert.ok(nav, 'main.rs shows the page at http://<host>:{port}/');
+  // every address the window is sent to (format!("http://localhost:{port}/...")) must be covered
+  const navs = [...main.matchAll(/format!\("(https?):\/\/([^:/"]+):\{port\}\//g)];
+  assert.ok(navs.length && /\.navigate\(/.test(main), 'main.rs shows the page at http://<host>:{port}/');
+  const nav = navs[0];
+  for (const n of navs) assert.ok(cap.remote.urls.includes(`${n[1]}://${n[2]}:*`), `the capability must cover ${n[1]}://${n[2]}:*`);
   assert.ok(cap.remote.urls.includes(`${nav[1]}://${nav[2]}:*`), `the capability must cover ${nav[1]}://${nav[2]}:* (any port)`);
   assert.ok(cap.remote.urls.includes('http://127.0.0.1:*'));
 });

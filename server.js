@@ -1188,6 +1188,19 @@ function main() {
       else spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [link], { detached: true, stdio: 'ignore' }).unref();
     }
   });
+  // started by the desktop app: when it is gone (it crashed, or was force-quit) this ends too, saving as Ctrl+C does;
+  // left running without a window it would hold the port and keep writing files a new copy cannot see as in use
+  if (process.env.ECHO_NATIVE === '1') {
+    const parent = process.ppid;
+    setInterval(() => {
+      try {
+        process.kill(parent, 0);
+      } catch {
+        console.log('The desktop app is gone: saving and closing.');
+        process.emit('SIGINT');
+      }
+    }, 2000).unref();
+  }
   process.on('SIGINT', async () => {
     const tx = server.getJob();
     if (tx && tx.active) tx.cancel();

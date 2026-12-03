@@ -31,7 +31,7 @@
     </div>
   </main>
   <script>
-    window.showError = function (text) {
+    window.echoStartError = window.showError = function (text) {
       document.getElementById('msg').hidden = true;
       var e = document.getElementById('err');
       e.textContent = text;
