@@ -66,10 +66,11 @@ test('expressive voice-over', async (t) => {
     return { dir, sec: w.samples.length / w.rate, w };
   };
   try {
-    await t.test('status lists 23 languages and the ready voices', async () => {
+    await t.test('status lists 21 languages (not Chinese or Japanese: the model cannot read them) and the ready voices', async () => {
       const s = await fetch(B + '/api/expressive').then((r) => r.json());
       assert.equal(s.installed, true);
-      assert.equal(s.languages.length, 23);
+      assert.equal(s.languages.length, 21);
+      assert.ok(!s.languages.some((l) => ['zh', 'ja'].includes(l.code)));
       assert.ok(s.languages.find((l) => l.code === 'ar' && l.rtl && !l.sounds && l.intensity));
       assert.ok(s.languages.find((l) => l.code === 'en' && l.sounds));
       assert.ok(s.voices.find((v) => v.id === 'heart'));
