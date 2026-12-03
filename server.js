@@ -927,9 +927,12 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
       // sign the bot's browser into a Google account: opens Google's sign-in on the bot's own profile; the person signs in
       if (req.method === 'POST' && p === '/api/login') {
         if (current && current.active) return json(res, 409, { error: 'The bot is in a meeting. Stop it first, then sign it in.' });
-        const { PROFILE, CHROME, profileDir } = require('./lib/session');
+        const { PROFILE, CHROME, profileDir, HAS_CHROME } = require('./lib/session');
+        if (!HAS_CHROME) return json(res, 400, { error: 'Signing the bot in needs Google Chrome. Install Chrome, then try again.' });
         fs.mkdirSync(PROFILE, { recursive: true });
-        spawn(CHROME, [`--user-data-dir=${PROFILE}`, `--profile-directory=${profileDir()}`, '--no-first-run', '--no-default-browser-check', 'https://accounts.google.com/AccountChooser?continue=' + encodeURIComponent('https://meet.google.com/')], { detached: true, stdio: 'ignore' }).unref();
+        const chrome = spawn(CHROME, [`--user-data-dir=${PROFILE}`, `--profile-directory=${profileDir()}`, '--no-first-run', '--no-default-browser-check', 'https://accounts.google.com/AccountChooser?continue=' + encodeURIComponent('https://meet.google.com/')], { detached: true, stdio: 'ignore' });
+        chrome.on('error', (e) => console.log('sign-in window: ' + e.message)); // never the whole app
+        chrome.unref();
         return json(res, 200, { ok: true });
       }
       // the Mac app runs without a window: the panel's Quit button ends it (never mid-recording or mid-job)
