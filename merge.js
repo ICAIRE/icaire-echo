@@ -116,8 +116,11 @@ function merge(whisper, segs) {
   return turns.filter((t) => t.text);
 }
 
+// scripts written without spaces between words (Chinese, Japanese, Thai, Lao, Khmer, Burmese): no space is added
+const NO_SPACE = /[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 function joinText(a, b) {
   if (!a) return b.trim();
+  if (NO_SPACE.test(a.slice(-1)) && NO_SPACE.test(b.trimStart().charAt(0))) return a + b.trimStart();
   return /^\s/.test(b) || /^[,.!?;:،؟]/.test(b) ? a + b : a + ' ' + b;
 }
 

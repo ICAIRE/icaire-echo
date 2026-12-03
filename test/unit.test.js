@@ -399,3 +399,38 @@ test('transcribe as we go: reads the WAV layout the desktop app really writes (h
   assert.equal(wav.read(path.join(dir, 'done.wav')).format, 3);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('clips are cut where the next speaker starts, never before it: no head of the last speaker in another language', async () => {
+  const whisper = require('../lib/whisper');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-cut-'));
+  // a voice-derived timeline (Record): its starts are the voices' own starts
+  const voices = path.join(dir, 'voices.json');
+  fs.writeFileSync(voices, JSON.stringify({ source: 'voices', segments: [{ start: 0.5, end: 6, speaker: 'A' }, { start: 6.2, end: 12, speaker: 'B' }] }));
+  // Meet's timeline: its indicator lights a little after the voice starts
+  const meet = path.join(dir, 'meet.json');
+  fs.writeFileSync(meet, JSON.stringify({ segments: [{ start: 0.5, end: 6, speaker: 'A', pid: 'a' }, { start: 6.2, end: 12, speaker: 'B', pid: 'b' }] }));
+  const audio = Float32Array.from({ length: 16000 * 13 }, (_, i) => (i > 16000 * 0.4 && i < 16000 * 12.2 ? 0.4 * Math.sin((2 * Math.PI * 220 * i) / 16000) * (1 + Math.sin(i / 800)) : 0));
+  const cutsOf = async (file) => (await whisper.speechClips(audio, whisper.loadTurns(file), 16000, { joinGap: 0 })).map(([a]) => a).filter((a) => a > 3);
+  const v = await cutsOf(voices);
+  const m = await cutsOf(meet);
+  fs.rmSync(dir, { recursive: true, force: true });
+  // (when the VAD finds the stretch as one, the speaker change is the only cut)
+  assert.ok(v.length && Math.abs(v[0] - 6.2) < 0.01, `voice-derived: cut at 6.2, got ${v}`);
+  assert.ok(m.length && Math.abs(m[0] - 6.2) < 0.01, `Meet: cut at the indicator, not before it (got ${m})`);
+});
+
+test('words: Chinese stays joined in the transcript, and a byte that cannot be read costs one letter, not the rest', () => {
+  const { wordsOf } = require('../lib/whisper');
+  const { writeTranscript } = require('../merge');
+  const tok = (t, f, to, raw) => ({ text: raw ? t : Buffer.from(t, 'utf8').toString('latin1'), offsets: { from: f, to }, id: 100, p: 0.9, t_dtw: -1 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-words-'));
+  fs.writeFileSync(path.join(dir, 'speakers.json'), JSON.stringify({ segments: [{ speaker: 'Ann', start: 0, end: 3 }] }));
+  const zh = wordsOf([tok('你', 0, 300), tok('好', 300, 600), tok('世', 600, 900), tok('界', 900, 1200)], 0, 'zh');
+  fs.writeFileSync(path.join(dir, 'w.json'), JSON.stringify({ segments: [{ start: 0, end: 1.2, text: '你好世界', words: zh.map((w) => ({ start: w.start, end: w.end, word: w.word })) }] }));
+  assert.equal(writeTranscript(dir, path.join(dir, 'w.json')).turns[0].text, '你好世界');
+  // a stray byte (0x80 on its own) in the middle of a segment
+  const en = wordsOf([tok(' hello', 0, 300), tok('\x80', 300, 350, true), tok(' world', 350, 600), tok(' again', 600, 900), tok('.', 900, 950)], 0, 'en');
+  const text = en.map((w) => w.word).join('');
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.match(text, /hello.*world again\./, `got ${JSON.stringify(text)}`);
+});
