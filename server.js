@@ -184,7 +184,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
           durationSec: meta.durationSec || 0,
           meetUrl: meta.meetUrl || '',
           kind: meta.kind || 'meeting',
-          speakers: [...new Set(segments.map((g) => g.speaker))],
+          speakers: [...new Set([...segments].sort((a, b) => a.start - b.start).map((g) => g.speaker))], // first to speak first
           segments: segments.length,
           files,
         };

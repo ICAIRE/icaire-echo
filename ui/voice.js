@@ -288,7 +288,9 @@ function control([k, label, kind, o]) {
     if (target) target.disabled = true;
   }
   row.append(el('label', { for: id }, label), input);
-  const reset = el('button', { class: 'reset', type: 'button', title: `Back to ${fmtNum(base(k), o)}`, 'aria-label': `Reset ${label}` }, icon('refresh'));
+  const b = base(k);
+  const shown = kind === 'toggle' ? (b ? 'on' : 'off') : kind === 'voice' ? voiceLabel(b) : kind === 'select' ? ((o() || []).find(([value]) => String(value) === String(b)) || [, b])[1] : fmtNum(b, o);
+  const reset = el('button', { class: 'reset', type: 'button', title: `Back to ${shown}`, 'aria-label': `Reset ${label}` }, icon('refresh'));
   reset.hidden = !changed;
   reset.addEventListener('click', () => setVal(k, base(k)));
   row.append(reset);
@@ -357,7 +359,7 @@ function renderAdvanced() {
   if (focus && $(focus)) $(focus).focus();
   const n = Object.keys(VO.changes).filter((k) => k !== 'voice').length;
   $('voAdvNote').textContent = n ? `${plural(n, 'change')} from ${presetOf(VO.preset).name}` : '';
-  $('voResetAll').disabled = !Object.keys(VO.changes).length;
+  $('voResetAll').disabled = !n; // the chosen voice is not one of the changes Reset all undoes
 }
 
 function renderCount() {
@@ -416,6 +418,7 @@ function renderAll() {
   $('voAdd').hidden = !expressive;
   $('voStrength').hidden = !expressive || !expressiveLanguage()?.intensity;
   $('voSearch').parentElement.hidden = expressive && (VO.catalog?.voices.length || 0) <= 6;
+  if ($('voSearch').parentElement.hidden) $('voSearch').value = ''; // a search no one can see does not filter
   $('voVoiceCaption').textContent = expressive ? 'Available voices' : 'Ready voices';
   $('voInsert').disabled = expressive && !VO.catalog?.installed;
   $('voGo').hidden = expressive && !VO.catalog?.installed;
@@ -804,7 +807,7 @@ $('voLangPick').addEventListener('change', () => {
 });
 $('voCancel').addEventListener('click', () => api('/api/voice/cancel').catch(() => {}));
 $('voResetAll').addEventListener('click', () => {
-  VO.changes = {};
+  VO.changes = 'voice' in VO.changes ? { voice: VO.changes.voice } : {}; // (a new pacing keeps the voice too)
   save();
   renderAll();
 });
@@ -998,7 +1001,7 @@ function insertTag(group, item) {
   const selected = queryStart === null ? draft.value.slice(start,end) : '';
   let tag = item.toLowerCase();
   if (group === 'Pause') tag = 'pause '+item.replace('½','0.5').replace(' ','');
-  if (group === 'Voice') tag = 'voice '+item;
+  if (group === 'Voice') tag = 'voice '+(voiceTagOf.get(item) || item);
   const mark = '['+tag+']';
   const wraps = group === 'Voice' || (selected && group === 'Mood');
   const text = wraps ? mark+selected+'[/'+tag.split(' ')[0]+']' : mark;
@@ -1034,12 +1037,26 @@ function positionTags() {
   panel.style.maxHeight = Math.max(80,up ? above : below)+'px';
   panel.style.top = (up ? anchor.top-panel.offsetHeight-4 : anchor.bottom+4)+'px';
 }
+// Standard voices for the tag picker: a name two voices share (Dora is Spanish and Portuguese) gets its language,
+// and the tag names that voice by its id, so the one pressed is the one heard
+const voiceTagOf = new Map();
+function standardVoiceItems() {
+  voiceTagOf.clear();
+  const count = {};
+  for (const v of VO.info.voices) count[v.name] = (count[v.name] || 0) + 1;
+  return VO.info.voices.map((v) => {
+    if (count[v.name] < 2) return v.name;
+    const label = `${v.name} (${langOf(v.id).name})`;
+    voiceTagOf.set(label, v.id);
+    return label;
+  });
+}
 function openTags(query='') {
   const soundItems = expressiveLanguage()?.sounds ? sounds : [];
   // Moods and sounds are Expressive's: Standard reads every word in one even voice, so it offers only pauses and voices
   const groups = isExpressive()
     ? {Pause:['½ s','1 s','2 s','4 s'], Mood:[...moods, 'Scared', 'Sarcastic', 'Dramatic', 'Crying'], Sound:soundItems, Voice:VO.catalog.voices.map(v => v.name)}
-    : {Pause:['½ s','1 s','2 s','4 s'], Voice:VO.info.voices.map(v => v.name)};
+    : {Pause:['½ s','1 s','2 s','4 s'], Voice:standardVoiceItems()};
   const container = $('voTagGroups');
   container.replaceChildren();
   for (const [group,items] of Object.entries(groups)) {

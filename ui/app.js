@@ -806,9 +806,11 @@ function renderRail() {
         if (!card.dataset.peaksLoaded) peaksSeen.observe(card);
         return card;
       }
-      // keep a drawn waveform; a flat placeholder (no sound yet when it was first shown) is fetched again
-      const wave = card && card.querySelector('.wave-graphic rect') ? card.querySelector('.wave-graphic') : null;
-      card = el('a', { class: 'wave-card', href: '#rec/' + encodeURIComponent(r.id), 'data-id': r.id, 'data-sig': sig }, el('strong', { dir: 'auto' }, titleOf(r)), wave || waveGraphic(null), el('small', {}, meta));
+      // keep a drawn waveform while its speakers are the same; a flat placeholder (no sound yet when it was first
+      // shown) or one drawn before the voices were told apart is fetched again, in the speakers' colours
+      const spk = (r.speakers || []).join('\n');
+      const wave = card && card.dataset.spk === spk && card.querySelector('.wave-graphic rect') ? card.querySelector('.wave-graphic') : null;
+      card = el('a', { class: 'wave-card', href: '#rec/' + encodeURIComponent(r.id), 'data-id': r.id, 'data-sig': sig, 'data-spk': spk }, el('strong', { dir: 'auto' }, titleOf(r)), wave || waveGraphic(null), el('small', {}, meta));
       if (wave) card.dataset.peaksLoaded = 'true';
       else loadPeaks(card);
       return card;
@@ -1082,9 +1084,13 @@ async function loadTranscript(r, fresh) {
     });
   }
   const turns = current.turns;
-  // speakers in order of first appearance: the same colours as the list on the right
+  // speakers in order of first appearance in the transcript; their colours follow the recording's own order (who
+  // spoke first), the same as the list on the right and the People list, even when someone's first sound had no words
   const order = [...new Set(turns.map((t) => t.speaker).filter((s) => s && s !== 'Unknown'))];
+  const palette = [...(r.speakers || []), ...order.filter((s) => !(r.speakers || []).includes(s))];
+  const colourOf = (s) => palette.indexOf(s);
   current.speakers = order;
+  current.palette = palette;
   const named = order.length > 0;
   $('txMeta').textContent = turns.length ? (named ? `${plural(turns.length, 'turn')} · ${plural(order.length, 'speaker')}` : plural(turns.length, 'line')) : 'No speech was found in this recording.';
   $('copyAll').hidden = $('copyRaw').hidden = $('txBox').hidden = !turns.length;
@@ -1094,7 +1100,7 @@ async function loadTranscript(r, fresh) {
   $('speakerFilter').replaceChildren(
     el('span', { class: 'muted' }, 'Speakers'),
     el('button', { type: 'button', class: 'chip-btn', 'aria-pressed': String(!current.filter), onclick: () => setFilter(null) }, 'All speakers'),
-    ...order.map((s, i) => el('button', { type: 'button', class: 'chip-btn', style: `--c:${INK[i % INK.length]}`, 'aria-pressed': String(current.filter === s), onclick: () => setFilter(s) }, el('span', { class: 'dot', 'aria-hidden': 'true' }), s))
+    ...order.map((s) => el('button', { type: 'button', class: 'chip-btn', style: `--c:${INK[colourOf(s) % INK.length]}`, 'aria-pressed': String(current.filter === s), onclick: () => setFilter(s) }, el('span', { class: 'dot', 'aria-hidden': 'true' }), s))
   );
   const lines = $('txLines');
   lines.replaceChildren();
@@ -1103,7 +1109,7 @@ async function loadTranscript(r, fresh) {
     if (current !== view) return;
     lines.append(...turns.slice(start, start + 100).map((t, offset) => {
       const i = start + offset;
-      const c = order.indexOf(t.speaker);
+      const c = order.includes(t.speaker) ? colourOf(t.speaker) : -1;
       const li = el('li', { class: 'tx-line', hidden: !!current.filter && t.speaker !== current.filter, 'data-i': String(i), 'data-speaker': t.speaker || '', style: c >= 0 ? `--c:${INK[c % INK.length]}` : null },
         el('button', { type: 'button', class: 'time-link', title: 'Play from here', onclick: () => seek(t.start, true) }, mmss(t.start)),
         el('div', { class: 'tx-say' },
@@ -1139,8 +1145,8 @@ function renderTimeline(r, turns) {
   box.hidden = false;
   const dur = Math.max(1, r.durationSec || end);
   box.replaceChildren(
-    ...order.map((name, i) =>
-      el('div', { class: 'timeline-row', style: `--c:${INK[i % INK.length]}` },
+    ...order.map((name) =>
+      el('div', { class: 'timeline-row', style: `--c:${INK[Math.max(0, ((current && current.palette) || order).indexOf(name)) % INK.length]}` },
         el('span', { class: 'timeline-name', dir: 'auto', title: name }, name),
         el('div', { class: 'timeline-track', onclick: (e) => { const b = e.currentTarget.getBoundingClientRect(); seek(((e.clientX - b.left) / b.width) * dur, true); } },
           ...bySpeaker.get(name).map((s) => el('i', { style: `left:${((s.start / dur) * 100).toFixed(3)}%;width:${Math.max(0.25, ((s.end - s.start) / dur) * 100).toFixed(3)}%` })),
@@ -1156,7 +1162,6 @@ let hits = [];
 let hitAt = -1;
 function applySearch(jump) {
   const q = $('txSearch').value.trim();
-  const ql = q.toLowerCase();
   const hadHits = hits.length > 0;
   hits = [];
   for (const li of (q || hadHits ? document.querySelectorAll('#txLines .tx-line') : [])) {
@@ -1166,21 +1171,20 @@ function applySearch(jump) {
       if (p.childElementCount) p.textContent = t;
       continue;
     }
-    const low = t.toLowerCase();
-    let at = low.indexOf(ql);
-    if (at < 0) {
+    // found in the text itself (lower-casing can change a text's length: "İ" becomes two letters)
+    const found = [...t.matchAll(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu'))];
+    if (!found.length) {
       if (p.childElementCount) p.textContent = t;
       continue;
     }
     const parts = [];
     let from = 0;
-    while (at >= 0) {
-      parts.push(t.slice(from, at));
-      const m = el('mark', {}, t.slice(at, at + q.length));
+    for (const f of found) {
+      parts.push(t.slice(from, f.index));
+      const m = el('mark', {}, f[0]);
       parts.push(m);
       hits.push(m);
-      from = at + q.length;
-      at = low.indexOf(ql, from);
+      from = f.index + f[0].length;
     }
     parts.push(t.slice(from));
     p.replaceChildren(...parts);
