@@ -26,6 +26,8 @@ jobs:
         with:
           workspaces: desktop
       - run: npm ci --no-audit --no-fund
+      # the shell's commands and its permissions in step ("not allowed by ACL" never ships)
+      - run: node --test test/desktop-acl.test.js
       - name: Build the app and the disk image
         run: bash packaging/mac/build.sh
       - name: Install from the disk image, start it, check it, quit it

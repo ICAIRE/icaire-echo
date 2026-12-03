@@ -486,6 +486,10 @@ function callHelp(failed) {
 // Inside the desktop app, recording is native: the microphone and the computer's sound are recorded by the app
 // itself (no share picker), into the recording's folder, and mixed into audio.wav when it ends.
 const NATIVE = window.__TAURI__ && window.__TAURI__.core;
+// a shell that does not allow its recording commands (an app whose permissions are behind its code: "Command
+// record_start not allowed by ACL") records through the page instead of failing (test/desktop-acl.test.js guards it)
+let nativeOk = !!NATIVE;
+const shellRefused = (e) => /\bcommand \w+ not (allowed|found)\b|\bACL\b/i.test(String((e && e.message) || e));
 async function startNative() {
   const err = $('startError');
   const btn = $('bigBtn');
@@ -505,8 +509,13 @@ async function startNative() {
     if (warnings.length) toast('Still recording audio. ' + warnings.join(' '));
   } catch (e) {
     btn.disabled = false;
+    if (id) await api(`/api/local/${id}/finish`, { durationMs: 0 }).catch(() => {}); // nothing was recorded: the empty folder goes
+    if (!local && shellRefused(e)) {
+      console.warn('The app refused its recording commands, recording through the page:', e);
+      nativeOk = false;
+      return startLocal();
+    }
     err.textContent = String((e && e.message) || e);
-    if (id) api(`/api/local/${id}/finish`, { durationMs: 0 }).catch(() => {}); // nothing was recorded: the empty folder goes
     return;
   }
   local.timer = setInterval(async () => {
@@ -529,7 +538,7 @@ async function startLocal() {
   const err = $('startError');
   err.textContent = '';
   if (snap && snap.active) return void (err.textContent = 'The bot is in a meeting right now. End it first.');
-  if (NATIVE) return startNative();
+  if (nativeOk) return startNative();
   const btn = $('bigBtn');
   btn.disabled = true;
   // the other people's voices only come out of the speakers, and the microphone's echo cancelling removes
