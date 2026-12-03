@@ -207,7 +207,6 @@ const ADV = [
     ['kokoro.trim', 'Let the voice cut its own silence at the ends', 'toggle'],
     ['kokoro.sentencePause', 'Pause between sentences inside a line', 'num', SECS],
     ['kokoro.clausePause', 'Pause at commas inside a line', 'num', SECS],
-    ['kokoro.continuous', 'Smooth joins across long lines (slower)', 'toggle'],
   ]],
   ['Pronunciation', 'pron'],
   ['Sound', [
