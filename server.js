@@ -45,7 +45,7 @@ const MIME = {
   '.ndjson': 'text/plain; charset=utf-8',
 };
 
-const { DATA } = require('./lib/paths');
+const { DATA, PACKAGED } = require('./lib/paths');
 
 function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = path.join(DATA, 'voiceovers'), runOptions = {}, whisperDetect = whisper.detect, voiceDetect = kokoro.detect, autoTranscribe = true, autoUpdate = false } = {}) {
   let voiceJob = null; // the voice-over being made (or the last one)
@@ -948,7 +948,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         if (!idle()) return json(res, 409, { error: 'Finish the recording or the job that is running first, then update.' });
         const r = await updater.apply();
         json(res, 200, r);
-        if (r.status === 'updated') restart();
+        if (r.status === 'updated') restart(); // (only once idle: something may have started during the download)
         return;
       }
       // name a voice once ("Speaker 2" -> "Haider"); the transcript follows
@@ -978,12 +978,21 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
 
   // nothing is recording, transcribing, making a voice-over or downloading
   const idle = () => !(current && current.active) && !(job && job.active) && !(voiceJob && voiceJob.active) && !local.size && !whisperSetup.active && !voiceSetup.active && !voiceExtra.active && !expressiveSetup.active;
-  // the launcher starts the app again when it ends with RESTART_CODE (and installs any new parts first)
-  const restart = () => setTimeout(() => process.exit(RESTART_CODE), 1500);
+  // fn runs once nothing is recording or being made (a recording started while an update downloaded finishes first)
+  const whenIdle = (fn) => (idle() ? fn() : setTimeout(() => whenIdle(fn), 5000));
+  // Restart with the new code, still only when idle at that moment. The desktop shell starts the installed app again
+  // when it ends with RESTART_CODE; a copy started by hand (npm start) starts itself again, in the same window.
+  const restart = () =>
+    setTimeout(() => {
+      if (!idle()) return whenIdle(restart);
+      if (PACKAGED) process.exit(RESTART_CODE);
+      server.close();
+      const args = process.argv.slice(1).concat(process.argv.includes('--no-open') ? [] : ['--no-open']); // the open page reloads itself
+      spawn(process.execPath, args, { stdio: 'inherit', env: { ...process.env, ECHO_RESTARTED: '1' } });
+      process.exit(0);
+    }, 1500);
   if (autoUpdate) updater.auto({ isIdle: idle, onUpdated: restart });
   // the installed app: new code is in place (restart with it), or a new app waits to replace this one once it closes
-  // (a recording started while the update downloaded finishes first)
-  const whenIdle = (fn) => (idle() ? fn() : setTimeout(() => whenIdle(fn), 5000));
   updater.on('restart', () => whenIdle(restart));
   updater.on('quit', () => whenIdle(() => setTimeout(() => process.exit(0), 1500)));
 
@@ -1040,14 +1049,21 @@ function main() {
     else spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [link], { detached: true, stdio: 'ignore' }).unref();
   };
   // already running (opened twice): show the one that runs, and leave
+  let tries = 0;
   server.on('error', (e) => {
     if (e.code !== 'EADDRINUSE') throw e;
+    // started again after an update: the old one is letting go of the port
+    if (process.env.ECHO_RESTARTED === '1' && tries++ < 20) return void setTimeout(() => server.listen(port, '127.0.0.1'), 500);
     console.log(`ICAIRE Echo is already running: http://localhost:${port}`);
     if (!process.argv.includes('--no-open')) openLink(`http://localhost:${port}`);
     setTimeout(() => process.exit(0), 500);
   });
   server.listen(port, '127.0.0.1', () => {
-    require('./lib/handoff').started(); // updated code that got this far starts properly
+    // updated code that stays up 20 s (or ends cleanly) started properly; one that crashes sooner counts as a failed
+    // start, and after two the installed code runs (lib/handoff.js)
+    const handoff = require('./lib/handoff');
+    setTimeout(() => handoff.started(), 20000).unref();
+    process.on('exit', (code) => (code === 0 || code === RESTART_CODE) && handoff.started());
     const link = `http://localhost:${port}`;
     console.log(`ICAIRE Echo: ${link}\n(keep this window open; Ctrl+C to quit)`);
     if (!process.argv.includes('--no-open')) {

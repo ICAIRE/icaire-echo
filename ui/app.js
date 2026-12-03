@@ -1586,9 +1586,17 @@ let restarting = false;
 function waitForRestart() {
   if (restarting) return;
   restarting = true;
-  // the app starts again by itself; reload once it answers, to show the new version
-  const tryIt = () => fetch('/api/state', { cache: 'no-store' }).then((r) => (r.ok ? location.reload() : setTimeout(tryIt, 1500))).catch(() => setTimeout(tryIt, 1500));
-  setTimeout(tryIt, 4000);
+  // reload once the app has really restarted: it first goes away, then answers again. While it waits for a recording
+  // or a job to finish first (lib/updater.js, server.js whenIdle), it keeps answering and this page stays as it is.
+  let gone = false;
+  const tryIt = () =>
+    fetch('/api/state', { cache: 'no-store' })
+      .then((r) => (gone && r.ok ? location.reload() : setTimeout(tryIt, 1500)))
+      .catch(() => {
+        gone = true;
+        setTimeout(tryIt, 1500);
+      });
+  setTimeout(tryIt, 1500);
 }
 async function updateClick() {
   const apply = update && (update.status === 'available' || update.status === 'ready');

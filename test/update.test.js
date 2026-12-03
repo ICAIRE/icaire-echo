@@ -117,9 +117,20 @@ test('the installed app updates its code inside the app and restarts with it', {
   assert.ok(!fs.existsSync(path.join(data, 'app', 'current.json')));
   fs.writeFileSync(zip, good);
 
-  // the real download: the server restarts with exit code 75
+  // a recording started before the download ends finishes first: no restart while it runs
   u = await post('/api/update/apply');
   assert.equal(u.status, 'updating');
+  const rec = await fetch(BASE + '/api/local/start', { method: 'POST', headers: { 'x-mrb': '1', 'content-type': 'application/json' }, body: JSON.stringify({ mime: 'audio/webm' }) }).then((r) => r.json());
+  assert.ok(rec.id, JSON.stringify(rec));
+  for (let i = 0; i < 100 && u.status !== 'updated'; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    u = (await (await fetch(BASE + '/api/state')).json()).update;
+  }
+  assert.equal(u.status, 'updated');
+  await new Promise((r) => setTimeout(r, 4000));
+  assert.equal(app.exitCode, null, 'no restart while the recording runs');
+  // the recording ends (nothing was recorded: its empty folder goes), then the server restarts with exit code 75
+  await fetch(BASE + `/api/local/${rec.id}/finish`, { method: 'POST', headers: { 'x-mrb': '1', 'content-type': 'application/json' }, body: JSON.stringify({ durationMs: 0 }) });
   assert.equal(await app.exited, 75, app.log());
   assert.ok(fs.existsSync(path.join(data, 'app', VERSION, 'server.js')));
   assert.deepEqual(fs.readdirSync(path.join(data, 'app')).filter((n) => /^download|\.part$/.test(n)), []);
@@ -130,10 +141,28 @@ test('the installed app updates its code inside the app and restarts with it', {
   u = await post('/api/update/check');
   assert.equal(u.current, 'v' + VERSION);
   assert.equal(u.status, 'current');
-  assert.ok(!fs.existsSync(path.join(data, 'app', 'boot.json')), 'a good start clears the count of failed starts');
+  assert.ok(fs.existsSync(path.join(data, 'app', 'boot.json')), 'a start counts until the app has stayed up or ended cleanly');
   const page = await (await fetch(BASE + '/')).text();
   assert.equal(page, fs.readFileSync(path.join(data, 'app', VERSION, 'ui', 'index.html'), 'utf8'));
+  await post('/api/quit');
+  assert.equal(await app.exited, 0);
+  assert.ok(!fs.existsSync(path.join(data, 'app', 'boot.json')), 'a clean quit clears the count of failed starts');
+
+  // new code that crashes soon after it starts (after it is listening) also counts as a failed start
+  const goodServer = fs.readFileSync(path.join(data, "app", VERSION, "server.js"));
+  fs.appendFileSync(path.join(data, 'app', VERSION, 'server.js'), "\nif (process.env.ECHO_APP_ROOT) setTimeout(() => { throw new Error('late crash on purpose'); }, 1500);\n");
+  for (let i = 0; i < 2; i++) {
+    app = start();
+    await up(app);
+    assert.equal(await app.exited, 1);
+  }
+  app = start();
+  await up(app);
+  u = await post('/api/update/check');
+  assert.equal(u.current, 'v1.0.0', 'after two crashes the installed code runs');
   await stop(app);
+  fs.writeFileSync(path.join(data, "app", VERSION, "server.js"), goodServer);
+  fs.rmSync(path.join(data, 'app', 'boot.json'), { force: true });
 
   // new code that cannot start: after two tries the installed code runs again
   fs.writeFileSync(path.join(data, 'app', VERSION, 'server.js'), "throw new Error('broken on purpose');\n");
