@@ -1544,25 +1544,34 @@ async function loadStorage() {
 function showUpdate(u) {
   if (update && JSON.stringify(u) === JSON.stringify(update)) return;
   update = u;
-  const busy = u.status === 'checking' || u.status === 'updating' || u.status === 'updated';
-  // the installed app is updated by installing the new version: the button opens its download page
-  const label = u.status === 'available' ? (u.packaged ? 'Download the new version' : 'Update now') : 'Check for updates';
+  const busy = u.status === 'checking' || u.status === 'updating' || u.status === 'updated' || u.status === 'installing';
+  const mb = (n) => (n >= 1e8 ? Math.round(n / 1e6) : (n / 1e6).toFixed(1)) + ' MB';
+  // the installed app updates itself: only the new code when that is enough, else the whole app
+  const version = u.latest && u.latest.sha ? ' ' + u.latest.sha.replace(/^v/, '') : '';
+  const label = u.status === 'ready' ? 'Restart now'
+    : u.status !== 'available' ? 'Check for updates'
+    : !u.packaged ? 'Update now'
+      : u.kind === 'page' ? 'Download the new version'
+        : `Update to${version}` + (u.size ? ` (${mb(u.size)})` : '');
+  const pr = u.progress && u.progress.total ? u.progress : null;
   const text = u.status === 'checking' ? 'Checking…'
     : u.status === 'available' ? 'A new version is ready' + (u.latest && u.latest.message ? `: ${u.latest.message}` : '')
-      : u.status === 'updating' ? 'Updating…'
-        : u.status === 'updated' ? 'Updated. Restarting…'
-          : u.status === 'current' ? 'Up to date'
-            : u.status === 'error' ? u.error : '';
+      : u.status === 'updating' ? (pr ? `Downloading the update: ${Math.floor((pr.got / pr.total) * 100)}% of ${mb(pr.total)}` : 'Updating…')
+        : u.status === 'ready' ? `Version${version} is downloaded. It starts the next time ICAIRE Echo opens, or restart now.`
+          : u.status === 'updated' ? 'Updated. Restarting…'
+          : u.status === 'installing' ? 'Installing the new version. ICAIRE Echo closes and opens again by itself.'
+            : u.status === 'current' ? 'Up to date'
+              : u.status === 'error' ? u.error : '';
   for (const b of [$('updateBtn'), $('updateBtn2')]) {
     b.disabled = busy;
     b.querySelector('span').textContent = label;
-    b.classList.toggle('primary', u.status === 'available');
+    b.classList.toggle('primary', u.status === 'available' || u.status === 'ready');
   }
   $('updateText').textContent = text;
   $('updateText2').textContent = text || 'ICAIRE Echo checks for a new version every few hours and updates itself when nothing is running.';
   $('versionNote').textContent = u.current ? `Version ${u.current}` : '';
-  $('appMenu').classList.toggle('has-update', u.status === 'available');
-  if (u.status === 'updated') waitForRestart();
+  $('appMenu').classList.toggle('has-update', u.status === 'available' || u.status === 'ready');
+  if (u.status === 'updated' || u.status === 'installing') waitForRestart();
 }
 let restarting = false;
 function waitForRestart() {
@@ -1573,7 +1582,7 @@ function waitForRestart() {
   setTimeout(tryIt, 4000);
 }
 async function updateClick() {
-  const apply = update && update.status === 'available';
+  const apply = update && (update.status === 'available' || update.status === 'ready');
   try {
     showUpdate(await api(apply ? '/api/update/apply' : '/api/update/check'));
   } catch (e) {

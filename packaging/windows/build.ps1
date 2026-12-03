@@ -40,6 +40,9 @@ foreach ($f in $files) {
   New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
   Copy-Item (Join-Path $Repo $f) $dst
 }
+# its version and engines fingerprint, for updates inside the app (packaging/release.js)
+& "$Work\$NodePkg\node.exe" (Join-Path $Repo 'packaging\release.js') stage "$Stage\app"
+if ($LASTEXITCODE -ne 0) { throw 'release.js stage failed' }
 
 # 3. the packages, installed with the bundled Node; other platforms' engines removed
 Push-Location "$Stage\app"

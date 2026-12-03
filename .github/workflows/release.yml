@@ -113,10 +113,14 @@ jobs:
     needs: [mac, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: out
           merge-multiple: true
+      # the app code alone and echo-update.json: what the installed app downloads to update itself
+      - name: Make the in-app update
+        run: node packaging/release.js publish out
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

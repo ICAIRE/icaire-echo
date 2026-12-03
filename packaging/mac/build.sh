@@ -32,6 +32,8 @@ NODE_BIN="$WORK/$NODE_PKG/bin"
 # 2. the app's own files (what git tracks, without tests, packaging, the desktop shell and notes)
 git -C "$REPO" ls-files | /usr/bin/grep -vE '^(test|packaging|desktop|docs|\.github)/|^(TODO|PRODUCT|DESIGN)\.md$' > "$WORK/files.txt"
 rsync -a --files-from="$WORK/files.txt" "$REPO/" "$STAGE/app/"
+# its version and engines fingerprint, for updates inside the app (packaging/release.js)
+"$NODE_BIN/node" "$REPO/packaging/release.js" stage "$STAGE/app"
 
 # 3. the packages, installed with the bundled Node so native parts match it; other platforms' engines removed
 (cd "$STAGE/app" && PATH="$NODE_BIN:$PATH" npm ci --omit=dev --no-audit --no-fund --loglevel=error)

@@ -226,6 +226,9 @@ fn video_test(args: &[String]) -> ! {
     std::process::exit(0);
 }
 
+/// the app's code was updated (lib/updater.js RESTART_CODE): start it again instead of closing
+const RESTART_CODE: i32 = 75;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 5 && args[1] == "--video-test" {
@@ -244,33 +247,47 @@ fn main() {
         .invoke_handler(tauri::generate_handler![record_start, record_pause, record_level, record_stop, quit_now])
         .setup(|app| {
             let handle = app.handle().clone();
-            std::thread::spawn(move || match start_server(&handle) {
-                Ok(port) => {
-                    *handle.state::<App>().port.lock().unwrap() = port;
-                    if let Some(w) = handle.get_webview_window("main") {
-                        let _ = w.navigate(format!("http://localhost:{port}/").parse().unwrap());
-                    }
-                    // the app ended on its own (Quit under More): close the window too
-                    loop {
-                        std::thread::sleep(Duration::from_millis(500));
-                        let ended = {
+            // starts that ended in a crash: updated code that cannot start gives way to the installed code after
+            // two (lib/handoff.js), so the third start runs that
+            let mut crashed = 0;
+            std::thread::spawn(move || loop {
+                match start_server(&handle) {
+                    Ok(port) => {
+                        *handle.state::<App>().port.lock().unwrap() = port;
+                        if let Some(w) = handle.get_webview_window("main") {
+                            let _ = w.navigate(format!("http://localhost:{port}/").parse().unwrap());
+                        }
+                        // the app ended on its own: after an update of its code (RESTART_CODE) it starts again with
+                        // the new code; otherwise (Quit under More) the window closes too
+                        let code = loop {
+                            std::thread::sleep(Duration::from_millis(500));
                             let state = handle.state::<App>();
                             let mut guard = state.child.lock().unwrap();
                             match guard.as_mut() {
-                                Some(c) => matches!(c.try_wait(), Ok(Some(_))),
-                                None => true,
+                                Some(c) => match c.try_wait() {
+                                    Ok(Some(status)) => break status.code(),
+                                    Ok(None) => {}
+                                    Err(_) => break None,
+                                },
+                                None => break None,
                             }
                         };
-                        if ended {
-                            handle.exit(0);
-                            return;
+                        if code == Some(RESTART_CODE) && !*handle.state::<App>().quitting.lock().unwrap() {
+                            continue;
                         }
+                        handle.exit(0);
+                        return;
                     }
-                }
-                Err(e) => {
-                    if let Some(w) = handle.get_webview_window("main") {
-                        let msg = serde_json::to_string(&e).unwrap_or_default();
-                        let _ = w.eval(&format!("window.showError && window.showError({msg})"));
+                    Err(e) => {
+                        if e.starts_with("ICAIRE Echo stopped while starting") && crashed < 2 {
+                            crashed += 1;
+                            continue;
+                        }
+                        if let Some(w) = handle.get_webview_window("main") {
+                            let msg = serde_json::to_string(&e).unwrap_or_default();
+                            let _ = w.eval(&format!("window.showError && window.showError({msg})"));
+                        }
+                        return;
                     }
                 }
             });

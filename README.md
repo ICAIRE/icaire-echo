@@ -103,8 +103,17 @@ Each recording has **Download** (transcript, subtitles, Markdown, audio) and **S
 
 ## Updates
 
-ICAIRE Echo checks GitHub for a new version every few hours. When there is one, **More › Check for
-updates** shows it and opens the download page; install the new version over the old one.
+ICAIRE Echo updates itself, inside the app. It checks GitHub for a new version every few hours.
+
+- **Most updates change only the app's own code** (a few MB). It downloads that in the background
+  and the new version runs the next time ICAIRE Echo opens, or straight away with **More › Restart now**.
+  Your microphone and screen permissions stay as they are.
+- **When the engines change too** (Node, the transcriber, the desktop shell), **More › Update to …**
+  downloads the new app for your computer, puts it in place, and ICAIRE Echo closes and opens again.
+
+Every download is checked against the release's `echo-update.json` before it is used, and new code
+that fails to start twice in a row gives way to the installed version. Versions before 1.0.4 still
+need the installer from the release page once.
 
 ## Good to know
 

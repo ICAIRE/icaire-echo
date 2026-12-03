@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 // Local control panel: http://localhost:4777
 // Paste a Meet link, press Join, watch it live, stop whenever you want, grab the files.
+
+// A newer version of the app's own code, downloaded by the in-app updater into the data folder, runs instead of the
+// installed one when it was made for the same engines (lib/handoff.js)
+const handedOver = require('./lib/handoff').handOff(__dirname);
+if (handedOver) {
+  module.exports = handedOver;
+  return;
+}
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -967,6 +975,11 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   // the launcher starts the app again when it ends with RESTART_CODE (and installs any new parts first)
   const restart = () => setTimeout(() => process.exit(RESTART_CODE), 1500);
   if (autoUpdate) updater.auto({ isIdle: idle, onUpdated: restart });
+  // the installed app: new code is in place (restart with it), or a new app waits to replace this one once it closes
+  // (a recording started while the update downloaded finishes first)
+  const whenIdle = (fn) => (idle() ? fn() : setTimeout(() => whenIdle(fn), 5000));
+  updater.on('restart', () => whenIdle(restart));
+  updater.on('quit', () => whenIdle(() => setTimeout(() => process.exit(0), 1500)));
 
   // A recording on this computer that never finished (the app was closed or restarted while recording, for example
   // by macOS after a permission was granted) is rescued when the app starts: its files become audio.wav and it is
@@ -1013,7 +1026,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   return server;
 }
 
-if (require.main === module) {
+function main() {
   const port = Number(process.env.PORT || 4777);
   const server = createServer({ autoUpdate: true });
   const openLink = (link) => {
@@ -1028,6 +1041,7 @@ if (require.main === module) {
     setTimeout(() => process.exit(0), 500);
   });
   server.listen(port, '127.0.0.1', () => {
+    require('./lib/handoff').started(); // updated code that got this far starts properly
     const link = `http://localhost:${port}`;
     console.log(`ICAIRE Echo: ${link}\n(keep this window open; Ctrl+C to quit)`);
     if (!process.argv.includes('--no-open')) {
@@ -1049,5 +1063,8 @@ if (require.main === module) {
     process.exit(0);
   });
 }
+
+// run directly, or handed over to by the installed app's own server.js (lib/handoff.js)
+if (require.main === module || process.env.ECHO_RUN_MAIN === '1') main();
 
 module.exports = { createServer };
