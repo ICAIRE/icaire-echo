@@ -353,3 +353,49 @@ test('transcribe as we go: a WAV is read while it is still being written', () =>
   fs.rmSync(dir, { recursive: true, force: true });
   assert.ok(Math.abs(n - 32000) <= 2, `2 s at 16 kHz: ${n} samples`);
 });
+
+test('transcribe as we go: reads the WAV layout the desktop app really writes (hound, WAVE_FORMAT_EXTENSIBLE float)', () => {
+  const { WavFollower } = require('../lib/live');
+  const wav = require('../lib/wav');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrb-follow-x-'));
+  // the header hound 3.5 writes for { channels: 1, bits_per_sample: 32, sample_format: Float }: format 0xFFFE,
+  // a 40-byte fmt chunk whose sub-format GUID says IEEE float, data from byte 68
+  const rate = 48000;
+  const head = Buffer.alloc(68);
+  head.write('RIFF', 0, 'ascii');
+  head.writeUInt32LE(0, 4); // still being written
+  head.write('WAVE', 8, 'ascii');
+  head.write('fmt ', 12, 'ascii');
+  head.writeUInt32LE(40, 16);
+  head.writeUInt16LE(0xfffe, 20);
+  head.writeUInt16LE(1, 22);
+  head.writeUInt32LE(rate, 24);
+  head.writeUInt32LE(rate * 4, 28);
+  head.writeUInt16LE(4, 32);
+  head.writeUInt16LE(32, 34);
+  head.writeUInt16LE(22, 36);
+  head.writeUInt16LE(32, 38);
+  head.writeUInt32LE(4, 40); // channel mask: front centre
+  Buffer.from('030000000000100080000000aa00389b71', 'hex').copy(head, 44); // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+  head.write('data', 60, 'ascii');
+  head.writeUInt32LE(0, 64);
+  const grow = path.join(dir, 'mic.wav');
+  fs.writeFileSync(grow, head);
+  const samples = Float32Array.from({ length: rate * 2 }, (_, i) => 0.5 * Math.sin((2 * Math.PI * 300 * i) / rate));
+  const body = Buffer.from(samples.buffer);
+  const f = new WavFollower(grow);
+  let got = [];
+  for (let at = 0; at < body.length; at += 19200) {
+    fs.appendFileSync(grow, body.subarray(at, at + 19200));
+    got.push(...f.read());
+  }
+  assert.ok(Math.abs(got.length - 32000) <= 2, `2 s at 16 kHz: ${got.length} samples`);
+  const peak = got.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+  assert.ok(peak > 0.4, `the sound is read, not silence (peak ${peak.toFixed(3)})`);
+  // the whole-file reader agrees once the sizes are filled in
+  head.writeUInt32LE(36 + 24 + body.length, 4);
+  head.writeUInt32LE(body.length, 64);
+  fs.writeFileSync(path.join(dir, 'done.wav'), Buffer.concat([head, body]));
+  assert.equal(wav.read(path.join(dir, 'done.wav')).format, 3);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
