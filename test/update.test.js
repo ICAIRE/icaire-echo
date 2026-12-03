@@ -175,7 +175,7 @@ test('the installed app updates its code inside the app and restarts with it', {
   await up(app);
   u = await post('/api/update/check');
   assert.equal(u.current, 'v1.0.0');
-  assert.equal(u.status, 'available');
+  assert.equal(u.status, 'current', 'the version that could not start is not offered again (the next release is)');
   await stop(app);
 });
 

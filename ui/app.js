@@ -1583,7 +1583,7 @@ function showUpdate(u) {
   }
   $('updateText').textContent = text;
   $('updateText2').textContent = text || 'ICAIRE Echo checks for a new version every few hours and updates itself when nothing is running.';
-  $('versionNote').textContent = u.current ? `Version ${u.current}` : '';
+  $('versionNote').textContent = u.current ? `Version ${String(u.current).replace(/^v(?=\d)/, '')}` : '';
   $('appMenu').classList.toggle('has-update', u.status === 'available' || u.status === 'ready');
   if (u.status === 'updated' || u.status === 'installing') waitForRestart();
 }
