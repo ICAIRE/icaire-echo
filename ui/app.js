@@ -677,7 +677,7 @@ async function stopLocal() {
     await me.uploads;
   }
   try {
-    const r = await api(`/api/local/${me.id}/finish`, { durationMs });
+    const r = await api(`/api/local/${me.id}/finish`, { durationMs, title: $('newTitle').value }); // a title typed while it recorded
     local = null;
     $('newTitle').value = '';
     await loadRecordings();
@@ -733,7 +733,7 @@ $('stopBtn').addEventListener('click', async () => {
   if (local) return stopLocal();
   $('stopBtn').disabled = true;
   try {
-    await api('/api/stop');
+    await api('/api/stop', { title: $('newTitle').value }); // a title typed while it recorded
   } catch {
     $('stopBtn').disabled = false;
   }

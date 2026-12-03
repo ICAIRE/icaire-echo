@@ -153,7 +153,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
       .readdirSync(outRoot, { withFileTypes: true })
       .filter((d) => d.isDirectory() && /^[\w-]+$/.test(d.name))
       .filter((d) => !(current && current.active && current.id === d.name))
-      .filter((d) => !local.has(d.name))
+      .filter((d) => !local.has(d.name) && !saving.has(d.name))
       .map((d) => {
         const dir = path.join(outRoot, d.name);
         let meta = {};
@@ -222,6 +222,8 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   }
 
   const local = new Map(); // microphone recordings in progress: id -> { startedAt, mime }
+  const saving = new Set(); // recordings ended and still being put together (mixed, the video added): busy until done
+  const inuse = require('./lib/inuse');
 
   const readRaw = (req, limit) =>
     new Promise((resolve, reject) => {
@@ -250,9 +252,17 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
     new Promise((resolve) => {
       const args = ['-hide_banner', '-y', '-ignore_length', '1', '-i', mic];
       if (sys) args.push('-ignore_length', '1', '-i', sys, '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.89:level=false');
-      args.push('-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', dst);
+      const tmp = dst.replace(/\.wav$/, '') + '.mixing.wav'; // audio.wav only ever exists whole
+      args.push('-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', tmp);
       const p = spawn(ffmpegPath, args, { windowsHide: true });
-      p.on('close', (code) => resolve(code === 0));
+      p.on('close', (code) => {
+        if (code === 0) {
+          try { fs.renameSync(tmp, dst); } catch { return resolve(false); }
+          return resolve(true);
+        }
+        fs.rmSync(tmp, { force: true });
+        resolve(false);
+      });
       p.on('error', () => resolve(false));
     });
 
@@ -315,7 +325,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   function freshId(root) {
     const base = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
     let id = base;
-    for (let n = 2; fs.existsSync(path.join(root, id)) || (voiceJob && voiceJob.id === id) || local.has(id); n++) id = `${base}-${n}`;
+    for (let n = 2; fs.existsSync(path.join(root, id)) || (voiceJob && voiceJob.id === id) || local.has(id) || (current && current.id === id); n++) id = `${base}-${n}`;
     return id;
   }
   // Google supplies the default and sign-in order during a run. Offline, Chrome's
@@ -593,6 +603,8 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
       if (req.method === 'POST' && p === '/api/join') {
         if (current && current.active) return json(res, 409, { error: 'The bot is already in a meeting. Stop it first.' });
         await closeSignInWindow(); // Chrome lets only one window use the bot's profile at a time
+        // on Windows the sign-in window cannot be closed from here: ask, instead of a browser error from the bot
+        if (process.platform === 'win32' && !runOptions.setupPage && !runOptions.profile && require('./lib/session').profileInUse()) return json(res, 409, { error: 'Close the Google sign-in window first, then press Join again.' });
         if (accountCheck) await accountCheck.catch(() => {}); // nor one Chrome: let a hidden account check finish first
         if (!HAS_CHROME && !runOptions.setupPage) return json(res, 400, { error: 'The meeting bot needs Google Chrome. Install it from google.com/chrome, then try again.' });
         const body = await readBody(req);
@@ -605,7 +617,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         const account = String(body.account || '').trim();
         if (account && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(account)) return json(res, 400, { error: 'Enter a valid Google account email.' });
         const name = String(body.name || 'Recorder').trim().slice(0, 60) || 'Recorder';
-        current = new BotRun({ ...runOptions, outRoot, url: u.toString(), account, name, show: !!body.show || !!body.talk, talk: !!body.talk });
+        current = new BotRun({ ...runOptions, outRoot, id: freshId(outRoot), url: u.toString(), account, name, title: cleanTitle(body.title), show: !!body.show || !!body.talk, talk: !!body.talk });
         current.on('update', broadcast);
         const run = current;
         if (body.live) {
@@ -620,18 +632,20 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
           };
           run.on('update', watch);
         }
-        const title = cleanTitle(body.title);
+        run.title = cleanTitle(body.title); // a title typed while it records comes with End (/api/stop)
         run.run().then(() => {
-          if (title && run.outDir && fs.existsSync(run.outDir)) try { setTitle(run.outDir, title); } catch {}
+          if (run.title && run.outDir && fs.existsSync(run.outDir)) try { setTitle(run.outDir, run.title); } catch {}
           broadcast();
           // the transcript is the payoff: start it as soon as the meeting is saved
           if (autoTranscribe && run.status === 'done') startTranscription(run.id).catch(() => endLive(run.id));
           else endLive(run.id);
-        });
+        }).catch((e) => console.log('meeting: ' + e.message)); // never the whole app
         return json(res, 200, current.snapshot());
       }
       if (req.method === 'POST' && p === '/api/stop') {
         if (!current || !current.active) return json(res, 409, { error: 'Nothing is running.' });
+        const body = await readBody(req);
+        if (typeof body.title === 'string') current.title = cleanTitle(body.title);
         current.stop('stopped from the control panel');
         return json(res, 200, { ok: true });
       }
@@ -823,7 +837,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
       if (req.method === 'POST' && (m = /^\/api\/rec-delete\/([\w-]+)$/.exec(p))) {
         const dir = recDir(m[1]);
         if (!dir || !fs.existsSync(dir)) return json(res, 404, { error: 'not found' });
-        if ((current && current.active && current.id === m[1]) || local.has(m[1]) || (job && job.active && job.id === m[1])) return json(res, 409, { error: 'It is still being recorded or transcribed.' });
+        if ((current && current.active && current.id === m[1]) || local.has(m[1]) || saving.has(m[1]) || (job && job.active && job.id === m[1])) return json(res, 409, { error: 'It is still being recorded or transcribed.' });
         fs.rmSync(dir, { recursive: true, force: true });
         return json(res, 200, { ok: true });
       }
@@ -867,7 +881,12 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         fs.mkdirSync(dir, { recursive: true });
         const body = await readBody(req);
         const people = Math.round(Number(body.people)); // how many people talk, when the person said so
-        local.set(id, { startedAt: new Date().toISOString(), title: cleanTitle(body.title), mime: String(body.mime || 'audio/webm').slice(0, 80), source: body.source === 'microphone+computer' ? 'microphone+computer' : 'microphone', people: people >= 1 && people <= 20 ? people : null });
+        const rec = { startedAt: new Date().toISOString(), title: cleanTitle(body.title), mime: String(body.mime || 'audio/webm').slice(0, 80), source: body.source === 'microphone+computer' ? 'microphone+computer' : 'microphone', people: people >= 1 && people <= 20 ? people : null, native: !!body.native };
+        local.set(id, rec);
+        // what it is, on disk from the start (a recording cut off by a crash is rescued with its title and people), and
+        // in use while it records: this server, and the desktop app that writes the files
+        fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ kind: 'local', ...(rec.title ? { title: rec.title } : {}), source: rec.source, startedAt: rec.startedAt, people: rec.people, inProgress: true }, null, 2));
+        inuse.lock(dir, body.native && process.env.ECHO_NATIVE === '1' ? [process.pid, process.ppid] : [process.pid]);
         // the desktop app records natively into this folder (mic.wav, system.wav); the browser sends chunks of audio.part
         if (!body.native) fs.writeFileSync(path.join(dir, 'audio.part'), '');
         // transcribe as it goes: the desktop app's two files as they grow, or the browser's audio.part
@@ -882,45 +901,65 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         return json(res, 200, { ok: true, bytes: buf.length });
       }
       if (req.method === 'POST' && (m = /^\/api\/local\/([\w-]+)\/finish$/.exec(p))) {
-        const rec = local.get(m[1]);
+        const id = m[1];
+        const rec = local.get(id);
         if (!rec) return json(res, 404, { error: 'No recording in progress with that id.' });
-        local.delete(m[1]);
-        if (lives.get(m[1])) lives.get(m[1]).stop(); // the files are mixed and removed below; the rest comes from audio.wav
-        const body = await readBody(req);
-        const dir = path.join(outRoot, m[1]);
-        const part = path.join(dir, 'audio.part');
-        const mic = path.join(dir, 'mic.wav');
-        const sys = path.join(dir, 'system.wav');
-        const has = (f) => fs.existsSync(f) && fs.statSync(f).size > 1024;
-        const screen = path.join(dir, 'screen.mp4');
-        let video = false;
-        if (has(mic)) {
-          // recorded by the desktop app: the microphone and the computer's sound, mixed here into one track
-          const ok = await mixToWav(mic, has(sys) ? sys : null, path.join(dir, 'audio.wav'));
-          if (!ok) return json(res, 500, { error: 'Could not mix the recording into audio.wav. The raw files are kept (mic.wav, system.wav).' });
-          // and the screen, when it was recorded: kept as screen.mp4 if putting it together fails
-          if (has(screen)) {
-            video = await muxVideo(screen, mic, has(sys) ? sys : null, path.join(dir, 'video.mp4'));
-            if (video) fs.rmSync(screen, { force: true });
+        // no more chunks from here; still busy (Quit, updates and Delete wait) until it is put together
+        local.delete(id);
+        saving.add(id);
+        try {
+          if (lives.get(id)) lives.get(id).stop(); // the files are mixed and removed below; the rest comes from audio.wav
+          const body = await readBody(req);
+          const title = typeof body.title === 'string' ? cleanTitle(body.title) : rec.title; // typed while it recorded
+          const dir = path.join(outRoot, id);
+          const part = path.join(dir, 'audio.part');
+          const mic = path.join(dir, 'mic.wav');
+          const sys = path.join(dir, 'system.wav');
+          const has = (f) => fs.existsSync(f) && fs.statSync(f).size > 1024;
+          const screen = path.join(dir, 'screen.mp4');
+          let video = false;
+          if (rec.native) {
+            // recorded by the desktop app: the microphone and the computer's sound, mixed here into one track (either
+            // alone when the other has nothing: a microphone that never delivered sound must not lose the call)
+            const first = has(mic) ? mic : has(sys) ? sys : null;
+            const second = first === mic && has(sys) ? sys : null;
+            if (!first) {
+              if (!has(screen)) {
+                fs.rmSync(dir, { recursive: true, force: true });
+                endLive(id);
+                return json(res, 400, { error: 'Nothing was recorded. Check that the microphone is allowed and working.' });
+              }
+              return json(res, 500, { error: 'No sound was recorded, only the screen. It is kept in the recording\'s folder as screen.mp4.' });
+            }
+            const ok = await mixToWav(first, second, path.join(dir, 'audio.wav'));
+            if (!ok) return json(res, 500, { error: 'Could not mix the recording into audio.wav. The raw files are kept (mic.wav, system.wav).' });
+            // and the screen, when it was recorded: kept as screen.mp4 if putting it together fails
+            if (has(screen)) {
+              video = await muxVideo(screen, first, second, path.join(dir, 'video.mp4'));
+              if (video) fs.rmSync(screen, { force: true });
+            }
+            for (const f of [mic, sys, path.join(dir, 'screen.log')]) fs.rmSync(f, { force: true });
+          } else {
+            if (!fs.existsSync(part) || fs.statSync(part).size === 0) {
+              fs.rmSync(dir, { recursive: true, force: true });
+              endLive(id);
+              return json(res, 400, { error: 'Nothing was recorded. Check that the microphone is allowed and working.' });
+            }
+            const ok = await toWav(part, path.join(dir, 'audio.wav'));
+            if (!ok) return json(res, 500, { error: 'Could not convert the recording to audio.wav. The raw file is kept as audio.part.' });
+            fs.unlinkSync(part);
           }
-          for (const f of [mic, sys, path.join(dir, 'screen.log')]) fs.rmSync(f, { force: true });
-        } else {
-          if (!fs.existsSync(part) || fs.statSync(part).size === 0) {
-            fs.rmSync(dir, { recursive: true, force: true });
-            endLive(m[1]);
-            return json(res, 400, { error: 'Nothing was recorded. Check that the microphone is allowed and working.' });
-          }
-          const ok = await toWav(part, path.join(dir, 'audio.wav'));
-          if (!ok) return json(res, 500, { error: 'Could not convert the recording to audio.wav. The raw file is kept as audio.part.' });
-          fs.unlinkSync(part);
+          const durationSec = Math.max(0, Number(body.durationMs) || 0) / 1000;
+          fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ kind: 'local', ...(title ? { title } : {}), source: rec.source, startedAt: rec.startedAt, durationSec, people: rec.people, ...(video ? { video: true } : {}) }, null, 2));
+          inuse.unlock(dir);
+          let transcribe = null;
+          if (body.transcribe !== false) {
+            try { transcribe = await startTranscription(id, {}); } catch (e) { transcribe = { error: e.message }; endLive(id); }
+          } else endLive(id);
+          return json(res, 200, { id, durationSec, transcribe });
+        } finally {
+          saving.delete(id);
         }
-        const durationSec = Math.max(0, Number(body.durationMs) || 0) / 1000;
-        fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ kind: 'local', ...(rec.title ? { title: rec.title } : {}), source: rec.source, startedAt: rec.startedAt, durationSec, people: rec.people, ...(video ? { video: true } : {}) }, null, 2));
-        let transcribe = null;
-        if (body.transcribe !== false) {
-          try { transcribe = await startTranscription(m[1], {}); } catch (e) { transcribe = { error: e.message }; endLive(m[1]); }
-        } else endLive(m[1]);
-        return json(res, 200, { id: m[1], durationSec, transcribe });
       }
       // is the bot signed in to Google? (read from its own profile on this computer, nothing is sent anywhere)
       if (req.method === 'GET' && p === '/api/account') return json(res, 200, botAccount());
@@ -977,7 +1016,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   });
 
   // nothing is recording, transcribing, making a voice-over or downloading
-  const idle = () => !(current && current.active) && !(job && job.active) && !(voiceJob && voiceJob.active) && !local.size && !whisperSetup.active && !voiceSetup.active && !voiceExtra.active && !expressiveSetup.active;
+  const idle = () => !(current && current.active) && !(job && job.active) && !(voiceJob && voiceJob.active) && !local.size && !saving.size && !whisperSetup.active && !voiceSetup.active && !voiceExtra.active && !expressiveSetup.active;
   // fn runs once nothing is recording or being made (a recording started while an update downloaded finishes first)
   const whenIdle = (fn) => (idle() ? fn() : setTimeout(() => whenIdle(fn), 5000));
   // Restart with the new code, still only when idle at that moment. The desktop shell starts the installed app again
@@ -1001,33 +1040,65 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   // listed like any other, so nothing recorded is lost.
   async function rescueInterrupted() {
     if (!fs.existsSync(outRoot)) return;
+    const readMeta = (dir) => {
+      try { return JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { return null; }
+    };
     for (const d of fs.readdirSync(outRoot, { withFileTypes: true })) {
-      if (!d.isDirectory() || !/^[\w-]+$/.test(d.name) || local.has(d.name)) continue;
+      if (!d.isDirectory() || !/^[\w-]+$/.test(d.name) || local.has(d.name) || saving.has(d.name) || (current && current.id === d.name)) continue;
       const dir = path.join(outRoot, d.name);
-      if (fs.existsSync(path.join(dir, 'audio.wav'))) continue;
+      // still being written by another copy of the app (one left running when the window crashed, say): not ours
+      if (inuse.inUse(dir)) continue;
       const mic = path.join(dir, 'mic.wav');
       const sys = path.join(dir, 'system.wav');
       const part = path.join(dir, 'audio.part');
       const big = (f) => fs.existsSync(f) && fs.statSync(f).size > 4096;
+      const saved = readMeta(dir) || {};
+      // a meeting the bot recorded: processed as at its normal end, with Meet's speaker names kept on disk as it went
+      const bot = fs.existsSync(path.join(dir, 'meeting.json')) || fs.existsSync(path.join(dir, 'events.ndjson')) || fs.existsSync(path.join(dir, 'video.part'));
+      if (bot && saved.meetUrl === undefined && (big(part) || big(path.join(dir, 'video.part')))) {
+        try {
+          const meeting = (() => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'meeting.json'), 'utf8')); } catch { return {}; } })();
+          const names = (() => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'names.json'), 'utf8')); } catch { return {}; } })();
+          const { finalize } = require('./lib/finalize');
+          const state = { names: names.names || {}, nameHistory: names.nameHistory || [], info: names.info || null, eventCount: 0 };
+          await finalize({ outDir: dir, state, botName: meeting.botName || 'Recorder', meetUrl: meeting.meetUrl || '' });
+          const meta = readMeta(dir) || {};
+          fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ ...meta, ...(meeting.title ? { title: meeting.title } : {}), rescued: true }, null, 2));
+          for (const f of ['meeting.json', 'names.json', inuse.LOCK]) fs.rmSync(path.join(dir, f), { force: true });
+          console.log('Rescued an interrupted meeting: ' + d.name);
+          broadcast();
+        } catch (e) {
+          console.log('rescue ' + d.name + ': ' + e.message);
+        }
+        continue;
+      }
+      // a recording on this computer: done already, unless it was cut off while it was being put together (its meta
+      // still says inProgress, or the raw files are still there)
+      const unfinished = saved.inProgress || big(mic) || big(sys) || big(part);
+      if (fs.existsSync(path.join(dir, 'audio.wav')) && !unfinished) continue;
       let ok = false;
-      const hadSys = big(sys);
+      const first = big(mic) ? mic : big(sys) ? sys : null;
+      const second = first === mic && big(sys) ? sys : null;
       const screen = path.join(dir, 'screen.mp4');
       let video = false;
-      if (big(mic)) {
-        ok = await mixToWav(mic, hadSys ? sys : null, path.join(dir, 'audio.wav'));
+      if (first) {
+        ok = await mixToWav(first, second, path.join(dir, 'audio.wav'));
         // the screen video is written in fragments, so a cut-short one still plays up to its last second
-        if (ok && big(screen) && (video = await muxVideo(screen, mic, hadSys ? sys : null, path.join(dir, 'video.mp4')))) fs.rmSync(screen, { force: true });
+        if (ok && big(screen) && (video = await muxVideo(screen, first, second, path.join(dir, 'video.mp4')))) fs.rmSync(screen, { force: true });
       } else if (big(part)) ok = await toWav(part, path.join(dir, 'audio.wav'));
+      else ok = fs.existsSync(path.join(dir, 'audio.wav'));
       if (!ok) continue;
-      for (const f of [mic, sys, part, path.join(dir, 'screen.log')]) fs.rmSync(f, { force: true });
+      for (const f of [mic, sys, part, path.join(dir, 'screen.log'), path.join(dir, inuse.LOCK)]) fs.rmSync(f, { force: true });
       let durationSec = 0;
       try {
         const w = require('./lib/wav').read(path.join(dir, 'audio.wav'));
         durationSec = w.samples.length / w.rate;
       } catch {}
       const started = /^(\d{4}-\d\d-\d\d)-(\d\d)-(\d\d)-(\d\d)/.exec(d.name);
-      const meta = { kind: 'local', source: hadSys ? 'microphone+computer' : 'microphone', startedAt: started ? `${started[1]}T${started[2]}:${started[3]}:${started[4]}Z` : null, durationSec, rescued: true, ...(video ? { video: true } : {}) };
-      if (!fs.existsSync(path.join(dir, 'meta.json'))) fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2));
+      // what was saved when it started (title, people, source) is kept
+      const { inProgress, ...kept } = saved;
+      const meta = { kind: 'local', source: second || first === sys ? 'microphone+computer' : 'microphone', startedAt: started ? `${started[1]}T${started[2]}:${started[3]}:${started[4]}Z` : null, ...kept, durationSec, rescued: true, ...(video ? { video: true } : {}) };
+      fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2));
       console.log('Rescued an interrupted recording: ' + d.name);
       broadcast();
     }
