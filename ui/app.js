@@ -682,6 +682,7 @@ async function stopLocal() {
     $('newTitle').value = '';
     await loadRecordings();
     if (r.transcribe && r.transcribe.error) toast("It's saved, but the transcript couldn't start: " + r.transcribe.error);
+    else if (r.transcribe && r.transcribe.status === 'queued') toast("It's saved. Its transcript starts when the one being made now is done.");
     else if (r.transcribe) showTx(r.transcribe, true);
     render();
     location.hash = '#rec/' + encodeURIComponent(r.id);

@@ -66,6 +66,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   const payload = () => ({
     current: current && current.snapshot(),
     transcribe: job && job.snapshot(),
+    transcribeWaiting: waiting.map((w) => w.id),
     voice: voiceJob && voiceJob.snapshot(),
     live: lives.size ? Object.fromEntries([...lives].filter(([, l]) => l).map(([id, l]) => [id, { lines: l.recent(30), at: Math.round(l.scan) }])) : null,
     voiceSetup: voiceSetup.status === 'idle' ? null : voiceSetup.snapshot(),
@@ -112,10 +113,17 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
     if (live) live.dispose();
   };
 
-  async function startTranscription(id, { model: modelName, language } = {}) {
+  // queue: the transcript at the end of a meeting waits for the one being made (asked by a person: refused, as before)
+  async function startTranscription(id, { model: modelName, language, queue = false } = {}) {
     const dir = recDir(id);
     if (!dir || !fs.existsSync(path.join(dir, 'audio.wav'))) throw Object.assign(new Error('This recording has no audio.wav.'), { code: 404 });
-    if (job && job.active) throw Object.assign(new Error('Already transcribing another recording. Wait for it or cancel it.'), { code: 409 });
+    if (job && job.active) {
+      if (!queue) throw Object.assign(new Error('Already transcribing another recording. Wait for it or cancel it.'), { code: 409 });
+      if (lives.get(id)) lives.get(id).stop(); // what it transcribed live is kept for when its turn comes
+      if (!waiting.some((w) => w.id === id)) waiting.push({ id, opts: { model: modelName, language } });
+      broadcast();
+      return { id, status: 'queued' };
+    }
     const w = await whisperDetect();
     if (!w.available) throw Object.assign(new Error(w.reason || 'Whisper is not available.'), { code: 400 });
     const model = w.models.find((m) => m.name === modelName) || w.models.find((m) => m.name === chosenModel(w)) || w.models[0];
@@ -135,9 +143,15 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
     job.on('update', broadcast);
     const mine = job;
     mine.run().then(() => {
+      // the next recording waiting for its transcript
+      setImmediate(() => {
+        const next = waiting.shift();
+        if (next) startTranscription(next.id, { ...next.opts, queue: true }).catch((e) => (console.log('transcript of ' + next.id + ': ' + e.message), endLive(next.id)));
+      });
       if (mine.status !== 'merging') return broadcast();
       try {
         const r = writeTranscript(dir, mine.out);
+        try { setMeta(dir, 'transcriptSource', undefined); } catch {} // the new transcript is the source again
         mine.set({ status: 'done', result: { turns: r.turns.length, unknown: r.unknown } });
       } catch (e) {
         mine.set({ status: 'error', error: 'Transcribed, but adding speaker names failed: ' + e.message });
@@ -223,6 +237,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
 
   const local = new Map(); // microphone recordings in progress: id -> { startedAt, mime }
   const saving = new Set(); // recordings ended and still being put together (mixed, the video added): busy until done
+  const waiting = []; // recordings whose transcript waits for the one being made: { id, opts }
   const inuse = require('./lib/inuse');
 
   const readRaw = (req, limit) =>
@@ -231,12 +246,10 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
       const chunks = [];
       req.on('data', (c) => {
         size += c.length;
-        if (size > limit) {
-          reject(new Error('too large'));
-          req.destroy();
-        } else chunks.push(c);
+        if (size <= limit) chunks.push(c);
+        else chunks.length = 0; // too large: read on without keeping it, so the answer reaches the page
       });
-      req.on('end', () => resolve(Buffer.concat(chunks)));
+      req.on('end', () => (size > limit ? reject(Object.assign(new Error('too large'), { code: 413 })) : resolve(Buffer.concat(chunks))));
       req.on('error', reject);
     });
 
@@ -400,6 +413,24 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
 
   // a recording's own name, kept in its meta.json
   const cleanTitle = (t) => String(t || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+  // one field of a recording's meta.json (undefined removes it)
+  function setMeta(dir, key, value) {
+    const file = path.join(dir, 'meta.json');
+    let meta = {};
+    try { meta = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+    if (value === undefined) delete meta[key];
+    else meta[key] = value;
+    fs.writeFileSync(file + '.tmp', JSON.stringify(meta, null, 2));
+    fs.renameSync(file + '.tmp', file);
+  }
+  // the file the transcript is made from now: the one uploaded last, else the transcriber's own
+  function transcriptSource(dir) {
+    let meta = {};
+    try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch {}
+    const files = [meta.transcriptSource, 'whisper.json', 'whisper.srt', 'whisper.vtt'].filter((f) => f && /^whisper\.(json|srt|vtt)$/.test(f));
+    return files.map((f) => path.join(dir, f)).find((f) => fs.existsSync(f)) || null;
+  }
+
   function setTitle(dir, title) {
     const file = path.join(dir, 'meta.json');
     let meta = {};
@@ -637,7 +668,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
           if (run.title && run.outDir && fs.existsSync(run.outDir)) try { setTitle(run.outDir, run.title); } catch {}
           broadcast();
           // the transcript is the payoff: start it as soon as the meeting is saved
-          if (autoTranscribe && run.status === 'done') startTranscription(run.id).catch(() => endLive(run.id));
+          if (autoTranscribe && run.status === 'done') startTranscription(run.id, { queue: true }).catch(() => endLive(run.id));
           else endLive(run.id);
         }).catch((e) => console.log('meeting: ' + e.message)); // never the whole app
         return json(res, 200, current.snapshot());
@@ -837,7 +868,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
       if (req.method === 'POST' && (m = /^\/api\/rec-delete\/([\w-]+)$/.exec(p))) {
         const dir = recDir(m[1]);
         if (!dir || !fs.existsSync(dir)) return json(res, 404, { error: 'not found' });
-        if ((current && current.active && current.id === m[1]) || local.has(m[1]) || saving.has(m[1]) || (job && job.active && job.id === m[1])) return json(res, 409, { error: 'It is still being recorded or transcribed.' });
+        if ((current && current.active && current.id === m[1]) || local.has(m[1]) || saving.has(m[1]) || waiting.some((w) => w.id === m[1]) || (job && job.active && job.id === m[1])) return json(res, 409, { error: 'It is still being recorded or transcribed.' });
         fs.rmSync(dir, { recursive: true, force: true });
         return json(res, 200, { ok: true });
       }
@@ -860,10 +891,22 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         const body = await readBody(req);
         const ext = (/\.(json|srt|vtt)$/i.exec(body.filename || '') || [])[0];
         if (!ext) return json(res, 400, { error: 'Upload a Whisper .json, .srt or .vtt file.' });
-        const src = path.join(dir, 'whisper' + ext.toLowerCase());
-        fs.writeFileSync(src, String(body.content || ''));
-        const { turns, txt } = writeTranscript(dir, src);
-        return json(res, 200, { turns: turns.length, preview: txt.split('\n').slice(0, 40).join('\n') });
+        // read first, from a file of its own: a wrong file must not replace the transcriber's whisper.json
+        const name = 'whisper' + ext.toLowerCase();
+        const tmp = path.join(dir, 'upload-' + name);
+        fs.writeFileSync(tmp, String(body.content || ''));
+        let made;
+        try {
+          made = writeTranscript(dir, tmp);
+        } catch (e) {
+          fs.rmSync(tmp, { force: true });
+          const src = transcriptSource(dir);
+          if (src) try { writeTranscript(dir, src); } catch {} // the transcript as it was
+          return json(res, 400, { error: `That file could not be read as a ${ext.slice(1)} transcript (${e.message}).` });
+        }
+        fs.renameSync(tmp, path.join(dir, name));
+        setMeta(dir, 'transcriptSource', name); // renames keep using it
+        return json(res, 200, { turns: made.turns.length, preview: made.txt.split('\n').slice(0, 40).join('\n') });
       }
       if (req.method === 'POST' && (m = /^\/api\/transcribe\/([\w-]+)$/.exec(p))) {
         const body = await readBody(req);
@@ -954,7 +997,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
           inuse.unlock(dir);
           let transcribe = null;
           if (body.transcribe !== false) {
-            try { transcribe = await startTranscription(id, {}); } catch (e) { transcribe = { error: e.message }; endLive(id); }
+            try { transcribe = await startTranscription(id, { queue: true }); } catch (e) { transcribe = { error: e.message }; endLive(id); }
           } else endLive(id);
           return json(res, 200, { id, durationSec, transcribe });
         } finally {
@@ -1000,7 +1043,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         } catch (e) {
           return json(res, 400, { error: e.message });
         }
-        const src = ['whisper.json', 'whisper.srt', 'whisper.vtt'].map((f) => path.join(dir, f)).find((f) => fs.existsSync(f));
+        const src = transcriptSource(dir);
         if (src) writeTranscript(dir, src);
         return json(res, 200, { ok: true });
       }
@@ -1016,7 +1059,7 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
   });
 
   // nothing is recording, transcribing, making a voice-over or downloading
-  const idle = () => !(current && current.active) && !(job && job.active) && !(voiceJob && voiceJob.active) && !local.size && !saving.size && !whisperSetup.active && !voiceSetup.active && !voiceExtra.active && !expressiveSetup.active;
+  const idle = () => !(current && current.active) && !(job && job.active) && !waiting.length && !(voiceJob && voiceJob.active) && !local.size && !saving.size && !whisperSetup.active && !voiceSetup.active && !voiceExtra.active && !expressiveSetup.active;
   // fn runs once nothing is recording or being made (a recording started while an update downloaded finishes first)
   const whenIdle = (fn) => (idle() ? fn() : setTimeout(() => whenIdle(fn), 5000));
   // Restart with the new code, still only when idle at that moment. The desktop shell starts the installed app again
