@@ -611,6 +611,9 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         if (body.live) {
           // transcribe as it goes, with Meet's own speaker turns
           const watch = () => {
+            // the meeting stopped recording: the live reader lets go of audio.part before it is converted and removed
+            // (on Windows an open file cannot be removed, and the meeting's names would be lost with it)
+            if (run.status !== 'recording' && lives.get(run.id)) lives.get(run.id).stop();
             if (run.status !== 'recording' || lives.has(run.id) || !run.outDir) return;
             lives.set(run.id, null); // claimed
             startLive(run.id, run.outDir, { stream: path.join(run.outDir, 'audio.part') }, () => (run.timeline?.segments || []).map((g) => [g.start, g.end, g.pid])).then((l) => !l && lives.delete(run.id));
