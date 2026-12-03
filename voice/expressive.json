@@ -195,13 +195,6 @@
    "intensity": true
   },
   {
-   "code": "ja",
-   "name": "Japanese",
-   "rtl": false,
-   "sounds": false,
-   "intensity": true
-  },
-  {
    "code": "ko",
    "name": "Korean",
    "rtl": false,
@@ -270,13 +263,6 @@
    "rtl": false,
    "sounds": false,
    "intensity": true
-  },
-  {
-   "code": "zh",
-   "name": "Chinese",
-   "rtl": false,
-   "sounds": false,
-   "intensity": true
   }
  ],
  "readyVoices": [
@@ -333,8 +319,6 @@
   "pt": "Olá e bem-vindos. É assim que a minha voz soa quando leio o seu texto.",
   "hi": "नमस्ते और स्वागत है। जब मैं आपकी स्क्रिप्ट पढ़ती हूँ तो मेरी आवाज़ ऐसी लगती है।",
   "tr": "Merhaba ve hoş geldiniz. Metninizi okurken sesim böyle duyulur.",
-  "ru": "Здравствуйте и добро пожаловать. Так звучит мой голос, когда я читаю ваш текст.",
-  "zh": "你好，欢迎。这就是我朗读你的稿子时的声音。",
-  "ja": "こんにちは、ようこそ。これが原稿を読むときの私の声です。"
+  "ru": "Здравствуйте и добро пожаловать. Так звучит мой голос, когда я читаю ваш текст."
  }
 }

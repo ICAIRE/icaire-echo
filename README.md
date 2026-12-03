@@ -6,7 +6,7 @@ voice-over. It all runs on your own computer. Nothing is uploaded.
 - **Record.** Send a bot into a Google Meet call, or record this computer's microphone and the call's
   sound (works for Zoom and Teams too). When you stop, the transcript is written on its own.
 - **Voice-overs.** Paste a script, pick a voice, get an MP3. **Standard**: 54 voices in 9 languages, fast.
-  **Expressive**: real laughs and sighs, stronger moods, Arabic and 21 more languages, and a voice made from a
+  **Expressive**: real laughs and sighs, stronger moods, Arabic and 20 more languages, and a voice made from a
   short recording.
 
 Made at [ICAIRE](https://icaire.org), the International Center for AI Research and Ethics.

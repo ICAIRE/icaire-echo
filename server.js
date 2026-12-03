@@ -784,7 +784,10 @@ function createServer({ outRoot = path.join(DATA, 'recordings'), voiceRoot = pat
         if (!v) return json(res, 400, { error: 'There is no such voice.' });
         const d = await voiceDetect();
         const settings = kokoro.settingsFor('presenter', { engine: 'expressive', expressive: { lang, voice: v.id, intensity: 0.5 }, music: { on: false } });
-        const key = 'x-' + kokoro.sampleKey({ x: 2, voice: v.id, own: v.own ? v.createdAt : 0 }, lang + text);
+        // the reference file's own state is in the key: a sample made before the voice was ready is made again
+        const ref = v.own ? null : chatterbox.readyFile(v.id);
+        const refStamp = ref && fs.existsSync(ref) ? fs.statSync(ref).mtimeMs : 0;
+        const key = 'x-' + kokoro.sampleKey({ x: 3, voice: v.id, own: v.own ? v.createdAt : 0, ref: refStamp }, lang + text);
         const dir = path.join(kokoro.CACHE, 'samples', key);
         const pick = () => (fs.existsSync(dir) ? fs.readdirSync(dir).find((x) => /^voice.(mp3|m4a)$/.test(x)) : null);
         if (pick()) return json(res, 200, { url: '/vo-sample/' + key + '/' + pick() });
