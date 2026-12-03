@@ -1655,16 +1655,29 @@ document.addEventListener('click', (e) => {
   for (const d of document.querySelectorAll('.app-menu[open], .export-menu[open]')) if (!d.contains(e.target)) d.open = false;
 });
 
-// A confirmation pop-up: resolves true when the person presses the action, false on Cancel or Escape
+// A confirmation pop-up: resolves true when the person presses the action, false on Cancel or Escape.
+// One answer answers one question: a new question (the desktop app's "Quit ICAIRE Echo?" over an open "Delete this
+// recording?") cancels the one it replaces (test/confirm.test.js).
+let confirmPending = null;
 function confirmBox({ title, text, ok = 'Delete' }) {
   const d = $('confirm');
+  if (confirmPending) confirmPending(false);
   $('confirmTitle').textContent = title;
   $('confirmText').textContent = text;
   $('confirmOk').textContent = ok;
   d.returnValue = '';
-  d.showModal();
+  if (!d.open) d.showModal();
   d.querySelector('[value="cancel"]').focus();
-  return new Promise((resolve) => d.addEventListener('close', () => resolve(d.returnValue === 'ok'), { once: true }));
+  return new Promise((resolve) => {
+    const onClose = () => done(d.returnValue === 'ok');
+    const done = (yes) => {
+      d.removeEventListener('close', onClose);
+      if (confirmPending === done) confirmPending = null;
+      resolve(yes);
+    };
+    confirmPending = done;
+    d.addEventListener('close', onClose);
+  });
 }
 window.confirmBox = confirmBox;
 // the desktop app's window was closed while something was still recording or being made
