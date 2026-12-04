@@ -980,7 +980,7 @@ async function openRecording(id) {
   $('exportOptions').replaceChildren(
     el('section', {}, el('h3', {}, 'Transcript'),
       dl('transcript.txt', 'Text', '.txt'),
-      dl('transcript.srt', 'Subtitles', '.srt'),
+      dl('transcript.srt', 'Captions for a video', '.srt, for YouTube, PowerPoint and video editors'),
       has('transcript.json') ? el('button', { type: 'button', class: 'download', onclick: downloadMarkdown }, icon('download'), el('span', {}, el('b', {}, 'Markdown'), el('small', {}, '.md, for notes and documents'))) : null,
       !has('transcript.txt') ? el('p', { class: 'muted' }, 'After it is transcribed.') : null
     ),
